@@ -174,3 +174,11 @@ async def test_null_fields_are_dropped_from_the_request_body():
         "drafts": [{"task": "t"}],
         "current": [{"memory_id": "m", "history_versions": [{"text": "old"}]}],
     }
+
+
+def test_default_state_budget_stays_under_the_measured_server_cap():
+    from memhub.config import Settings
+
+    # System One rejects a state above ~52k characters with 422; the reconcilers
+    # trim their state to this budget, so it has to stay clearly below.
+    assert Settings().jev_max_question_chars <= 45_000

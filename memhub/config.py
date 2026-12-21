@@ -178,7 +178,11 @@ class Settings(BaseSettings):
     jev_timeout: float = 30.0
     jev_max_questions: int = 64
     jev_max_request_chars: int = 100_000
-    jev_max_question_chars: int = 60_000
+    # Budget for one state plus one question, and the state budget both reconcilers
+    # trim their candidate heads to. System One answers 422 "请求校验失败" once the
+    # state alone passes roughly 52k characters (measured: 51,990 accepted, 53,000
+    # rejected; question size does not count), so keep a margin under that.
+    jev_max_question_chars: int = 45_000
     reconcile_concurrency: int = 4
     reconcile_candidate_limit: int = 64
     reconcile_batch_size: int = 1
