@@ -62,6 +62,19 @@ class DecisionProvider(Protocol):
     ) -> dict[str, JevAnswer]: ...
 
 
+def _drop_nulls(value: Any) -> Any:
+    """System One rejects a request whose body carries any null value.
+
+    Optional fields such as ``branch`` reach the client as ``None``; an empty
+    string is rejected as well, so the key has to disappear entirely.
+    """
+    if isinstance(value, dict):
+        return {k: _drop_nulls(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_drop_nulls(v) for v in value]
+    return value
+
+
 class JevClient:
     """Pooled async HTTP client for the official /v1/systemone contract."""
 
@@ -167,7 +180,11 @@ class JevClient:
             try:
                 response = await self._client.post(
                     self.endpoint, headers=self._headers,
-                    json={"model": self.model, "state": state, "questions": questions},
+                    json={
+                        "model": self.model,
+                        "state": _drop_nulls(state),
+                        "questions": _drop_nulls(questions),
+                    },
                 )
                 response.raise_for_status()
                 payload = response.json()

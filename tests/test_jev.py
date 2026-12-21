@@ -144,3 +144,33 @@ async def test_transport_failure_is_not_retried_and_context_rejection():
 def test_invalid_limits(option):
     with pytest.raises(ValueError, match="positive"):
         JevClient(endpoint="https://test", api_key="test", **{option: 0})
+
+
+async def test_null_fields_are_dropped_from_the_request_body():
+    import json
+
+    seen = {}
+
+    def handler(request):
+        seen.update(json.loads(request.content))
+        return reply(request)
+
+    state = {
+        "drafts": [{"task": "t", "branch": None}],
+        "current": [
+            {
+                "memory_id": "m",
+                "branch": None,
+                "history_versions": [{"branch": None, "text": "old"}],
+            }
+        ],
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+        jev = JevClient(endpoint="https://test", api_key="test", http_client=transport)
+        await jev.evaluate(state=state, questions=questions(1))
+        await jev.aclose()
+
+    assert seen["state"] == {
+        "drafts": [{"task": "t"}],
+        "current": [{"memory_id": "m", "history_versions": [{"text": "old"}]}],
+    }
