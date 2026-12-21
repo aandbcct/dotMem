@@ -1,6 +1,6 @@
 # 评测与论文实验数据
 
-> 技术论文：[*Remembering What Still Holds: Versioned Long-Term Memory for Chat Agents in Deployed Advertising Support*](public/Versioned-memory.pdf)（已提交 arXiv，预印本挂出前可在 GitHub 查看完整 [PDF](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf)）。
+> 技术论文：[*Remembering What Still Holds: Deploying Versioned Memory for Advertiser Support*](https://arxiv.org/abs/2612.30884)（arXiv:2612.30884，[PDF](https://arxiv.org/pdf/2612.30884) · [HF Daily Papers](https://huggingface.co/papers/2612.30884)）。
 
 一句话：**同一套读写框架与 27B 模型下，写时版本化记忆（Write-Time Versioning + `MEMJEV`）在两周生产 A/B 实验、540 题跨天业务基准 Ad-MemBench 以及 LoCoMo / LongMemEval-S / PersonaMem-v2 三项公开全量基准上均取得最优表现。**
 

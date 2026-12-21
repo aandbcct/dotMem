@@ -2,7 +2,7 @@
 
 > 可选阅读。安装、写记忆、接 MemHub 都不用看这一页。
 >
-> 关于写时版本化架构、生产实测延迟与消融分析，也可阅读技术论文 [*Remembering What Still Holds*](public/Versioned-memory.pdf)（[GitHub PDF](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf)）。
+> 关于写时版本化架构、生产实测延迟与消融分析，也可阅读技术论文 [*Remembering What Still Holds: Deploying Versioned Memory for Advertiser Support*](https://arxiv.org/abs/2612.30884)（[PDF](https://arxiv.org/pdf/2612.30884)）。
 
 memhub 采用「核心 SDK + 生态接入层」的分层设计。**SDK 是唯一的核心**，对外的
 CLI / REST / MCP / Skill 都是围绕它的并列接入方式（frontends），互不依赖、可按需启用。
