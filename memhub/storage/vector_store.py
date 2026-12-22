@@ -11,7 +11,6 @@ import json
 import sqlite3
 import hashlib
 import math
-import fcntl
 import struct
 import time
 import uuid
@@ -23,6 +22,7 @@ from typing import Any, Iterator
 import chromadb
 from chromadb.config import Settings
 
+from memhub.locking import exclusive_file
 from memhub.storage.history_store import HistoryStore
 from memhub.types import _LIST_SEP, Layer, MemoryNode, MemoryStatus
 
@@ -247,6 +247,18 @@ class ChromaVectorStore(VectorStore):
         self._journal.execute(
             "CREATE TABLE IF NOT EXISTS tombstones (node_id TEXT PRIMARY KEY)"
         )
+        self._journal.executescript("""
+            CREATE TABLE IF NOT EXISTS fact_versions (
+                memory_id TEXT PRIMARY KEY, fact_id TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS versions_by_fact ON fact_versions(fact_id);
+            CREATE TABLE IF NOT EXISTS source_claims (
+                memory_id TEXT NOT NULL, source_id TEXT NOT NULL,
+                start INTEGER NOT NULL, stop INTEGER NOT NULL,
+                PRIMARY KEY(memory_id, source_id, start, stop)
+            );
+            CREATE INDEX IF NOT EXISTS claims_by_source ON source_claims(source_id);
+        """)
         indexed = self._journal.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='requests'"
         ).fetchone()
@@ -293,8 +305,7 @@ class ChromaVectorStore(VectorStore):
             if getattr(self._local, "inside", False):
                 yield
                 return
-            with self._lock_path.open("a") as handle:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            with exclusive_file(self._lock_path):
                 self._local.inside = True
                 try:
                     if recover:
@@ -302,7 +313,6 @@ class ChromaVectorStore(VectorStore):
                     yield
                 finally:
                     self._local.inside = False
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     @staticmethod
     def _check_metadata_schema(meta: dict) -> None:
@@ -973,6 +983,19 @@ class ChromaVectorStore(VectorStore):
             for i, event in enumerate(payload.get("audit", [])):
                 self._history.append(**event, event_key=f"{plan_id}:{i}")
         with self._journal:
+            # 节点与历史都已落盘，同一事务公布版本、证据和完成状态。
+            for row in rows:
+                fact_id = json.loads(row["meta"]["custom"]).get("fact_id")
+                if fact_id:
+                    self._journal.execute(
+                        "INSERT INTO fact_versions(memory_id,fact_id) VALUES (?,?)",
+                        (row["id"], fact_id),
+                    )
+            self._journal.executemany(
+                "INSERT OR IGNORE INTO source_claims VALUES (?,?,?,?)",
+                [(item["memory_id"], item["source_id"], *item["span"])
+                 for item in payload.get("shared", {}).get("evidence", [])],
+            )
             if payload.get("edges") or any(
                 n["meta"]["layer"] == Layer.L3_DERIVED.value for n in rows
             ):
@@ -1267,6 +1290,31 @@ class ChromaVectorStore(VectorStore):
             if close is not None:
                 close()
 
+    def fact_versions(self, fact_id: str) -> list[str]:
+        with self._guard():
+            return [row[0] for row in self._journal.execute(
+                "SELECT memory_id FROM fact_versions WHERE fact_id=? ORDER BY rowid", (fact_id,)
+            )]
+
+    def evidence_for(self, memory_ids: list[str]) -> dict[str, list[dict]]:
+        result = {mid: [] for mid in memory_ids}
+        with self._guard():
+            for mid, sid, start, stop in self._journal.execute(
+                "SELECT memory_id,source_id,start,stop FROM source_claims "
+                "WHERE memory_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
+                (json.dumps(memory_ids),),
+            ):
+                result[mid].append({"source_id": sid, "span": [start, stop]})
+        return result
+
+    def source_claims(self, source_id: str) -> list[dict]:
+        with self._guard():
+            return [{"memory_id": mid, "span": [start, stop]}
+                    for mid, start, stop in self._journal.execute(
+                        "SELECT memory_id,start,stop FROM source_claims WHERE source_id=? ORDER BY rowid",
+                        (source_id,),
+                    )]
+
     def completed_request(self, request_key: str) -> dict | None:
         """The committed result of ``request_key``, or None while it has not committed."""
         with self._guard():
@@ -1278,6 +1326,8 @@ class ChromaVectorStore(VectorStore):
         if row is None:
             return None
         plan = json.loads(row[0])
+        if "shared" in plan:
+            return plan["shared"]
         return {
             "extra_node_ids": [n["id"] for n in plan["nodes"]],
             "commit_passed": bool(plan["nodes"] or plan["patches"]),
@@ -1333,6 +1383,7 @@ class ChromaVectorStore(VectorStore):
         processed_evidence: list[str] | None = None,
         decisions: list[dict] | None = None,
         edges: list[tuple[str, str]] | None = None,
+        shared: dict | None = None,
     ) -> bool:
         """Recoverable append/link with revision and scope CAS, never erase documents.
 
@@ -1344,6 +1395,9 @@ class ChromaVectorStore(VectorStore):
         with self._guard():
             scope_key = json.dumps(scope)
             epoch = self.scope_epoch(scope)
+            # 同一来源换号时，原判定优先于版本检查。
+            if shared and request_key and self.completed_request(request_key) is not None:
+                return False
             plan_key = json.dumps(
                 [
                     scope,
@@ -1351,6 +1405,7 @@ class ChromaVectorStore(VectorStore):
                     sorted(archives),
                     sorted(expected.items()),
                     sorted(processed_evidence or []),
+                    *([request_key, shared] if shared else []),
                 ]
             )
             plan_id = hashlib.sha256(plan_key.encode()).hexdigest()
@@ -1513,7 +1568,7 @@ class ChromaVectorStore(VectorStore):
                         "processed evidence must be a validated current fact"
                     )
                 patches.setdefault(fid, fact.to_metadata())["s2_evidence_count"] = 1
-            if not nodes and not archives and not processed_evidence:
+            if not nodes and not archives and not processed_evidence and not shared:
                 if request_key:
                     # Nothing changes, but the request has completed: record it so a
                     # retry replays it and deferred reviews know it has finished.
@@ -1572,6 +1627,7 @@ class ChromaVectorStore(VectorStore):
                 "decisions": decisions or [],
                 "request_key": request_key,
                 "semantic": semantic,
+                **({"shared": shared} if shared else {}),
                 "audit": audit,
                 "nodes": [
                     {

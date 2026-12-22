@@ -10,21 +10,22 @@ device's store and replicates it to the sync target in ``hub.json``.
 """
 from __future__ import annotations
 
-import fcntl
+import asyncio
 import hashlib
 import json
 import os
 import secrets
 import sqlite3
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from memhub.config import Settings
+from memhub.locking import exclusive_file
 
 DEFAULT_HUB_DIR = Path.home() / ".memhub"
 
@@ -42,6 +43,8 @@ class HubConfig:
 
     base_url: str = ""
     api_key: str = ""
+    instance_id: str = ""
+    app_id: str = "default"
 
 
 @dataclass
@@ -173,7 +176,14 @@ def unpublish_runtime(
 
 
 def resolve_hub_config(hub_dir: str | Path | None = None) -> HubConfig:
-    """The Core running on this machine, from its published runtime receipt."""
+    """明确设置的远端优先，否则使用本机发布的地址及身份。"""
+    names = ("MEMHUB_HUB_URL", "MEMHUB_HUB_API_KEY", "MEMHUB_HUB_INSTANCE_ID")
+    app_id = hub_settings(hub_dir).default_app_id
+    if any(key in os.environ for key in names):
+        url, token, instance = (os.environ.get(key, "").strip() for key in names)
+        if not (url and token and instance):
+            raise RuntimeError("远端 Hub 必须同时配置 " + ", ".join(names))
+        return HubConfig(url.rstrip("/"), token, instance, app_id)
     runtime_path = _runtime_path(hub_dir)
     token_path = _token_path(hub_dir)
     if not runtime_path.is_file() or not token_path.is_file():
@@ -182,8 +192,11 @@ def resolve_hub_config(hub_dir: str | Path | None = None) -> HubConfig:
             "or `memhub install-service`"
         )
     runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
+    if not isinstance(runtime.get("instance_id"), str) or not runtime["instance_id"].strip():
+        raise RuntimeError("本机 Hub 缺少有效实例号")
     return HubConfig(
         base_url=str(runtime["base_url"]),
+        instance_id=runtime["instance_id"], app_id=app_id,
         api_key=token_path.read_text(encoding="utf-8").strip(),
     )
 
@@ -260,15 +273,26 @@ class CursorStore:
         ).fetchall()
         return [Cursor(*row) for row in rows]
 
-    @contextmanager
-    def lock(self, source: str, path: str) -> Iterator[None]:
+    @asynccontextmanager
+    async def lock(self, source: str, path: str) -> AsyncIterator[None]:
         """Serialize scanners of one transcript (two Stop hooks can overlap)."""
         locks = self._root / "locks"
         locks.mkdir(exist_ok=True)
         name = hashlib.sha1(f"{source}\0{path}".encode()).hexdigest()
-        with (locks / f"{name}.lock").open("a") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        stack = ExitStack()
+        # 等待进程锁时不能阻塞仍在提交的上一个扫描任务。
+        pending = asyncio.get_running_loop().run_in_executor(
+            None, stack.enter_context, exclusive_file(locks / f"{name}.lock")
+        )
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            # 工作线程可能还在等锁，取得后立即释放。
+            def release(done: asyncio.Future[None]) -> None:
+                done.result()
+                stack.close()
+
+            pending.add_done_callback(release)
+            raise
+        with stack:
+            yield

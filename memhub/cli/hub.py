@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import platform
 import subprocess
 import sys
 import time
@@ -21,7 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from statistics import median
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import httpx
 import typer
@@ -143,7 +144,10 @@ def _spawn_detached(argv: list[str], log_path: Path) -> None:
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=log,
-            start_new_session=True,
+            **(
+                {"creationflags": subprocess.CREATE_NO_WINDOW}
+                if sys.platform == "win32" else {"start_new_session": True}
+            ),
         )
 
 
@@ -366,12 +370,16 @@ def hub_install_service(
     """开机/登录自动启动 Hub Core（macOS LaunchAgent / Linux systemd --user）。
 
     服务不继承 shell 环境变量，模型 API key 请写在 ~/.memhub/config.yaml。"""
+    if sys.platform == "win32":
+        raise typer.BadParameter("Windows 不支持登录自启，请使用 memhub serve")
     _echo(hub_service.install_service(hub_dir=hub_dir, port=port))
 
 
 @hub_app.command("uninstall-service")
 def hub_uninstall_service() -> None:
     """停止并移除 Hub Core 自启动服务（不删除记忆数据）。"""
+    if sys.platform == "win32":
+        raise typer.BadParameter("Windows 不支持登录自启，请使用 memhub serve")
     _echo(hub_service.uninstall_service())
 
 
@@ -433,7 +441,8 @@ def hub_ui(
     """在浏览器里按项目查看、搜索、编辑、删除记忆（页面由本机 Core 提供）。"""
     cfg = resolve_hub_config(hub_dir)
     # The token rides in the fragment: it never reaches a server log or a referer.
-    url = f"{cfg.base_url}/ui#token={cfg.api_key}"
+    fragment = urlencode({"token": cfg.api_key, "instance_id": cfg.instance_id, "app_id": cfg.app_id})
+    url = f"{cfg.base_url}/ui#{fragment}"
     typer.echo(f"{cfg.base_url}/ui")
     if not no_open:
         webbrowser.open(url)
@@ -1180,6 +1189,7 @@ def hub_recall(
     raw_limit: int = typer.Option(5, "--raw-limit"),
     workspace: str = typer.Option("", "--workspace", "-w", help="限定项目路径并返回项目约定视图"),
     json_out: bool = typer.Option(False, "--json"),
+    purpose: str = typer.Option("auto", "--purpose", help="auto、本人点名 explicit 或查历史 history"),
     hub_dir: str | None = HubDir,
 ) -> None:
     """同时检索当前记忆和历史对话 Evidence，或按 --source-id 展开 L0 原话。"""
@@ -1195,7 +1205,7 @@ def hub_recall(
         async def fetch_source() -> dict[str, Any]:
             async with make_client(hub_dir) as client:
                 return await client.get_conversation(
-                    target_id, context_turns=max(0, min(context_turns, CONTEXT_MAX_TURNS))
+                    target_id, purpose=purpose, context_turns=max(0, min(context_turns, CONTEXT_MAX_TURNS))
                 )
 
         result = asyncio.run(fetch_source())
@@ -1210,7 +1220,7 @@ def hub_recall(
                 ANCHOR_CHARS if item.get("is_anchor") else CONVERSATION_ROW_CHARS,
             )
             lines.append(
-                f"- {_when(item)}[{item['session_id']}] (L0 {item.get('source_id', '')}){marker}\n"
+                f"- {_when(item)}[{item.get('session_id', '')}] (L0 {item.get('source_id', '')}){marker}\n"
                 f"{body}"
             )
         typer.echo("\n\n".join(lines) or "没有找到对应的原始对话。")
@@ -1219,6 +1229,8 @@ def hub_recall(
     async def search() -> dict[str, Any]:
         async with make_client(hub_dir) as client:
             kw: dict[str, Any] = {"query": query, "limit": limit, "raw_limit": raw_limit}
+            if purpose != "auto":
+                kw["purpose"] = purpose
             if workspace:
                 kw["workspace"] = workspace
             return await client.recall(**kw)
@@ -1238,7 +1250,7 @@ def hub_recall(
         sections.append(
             "## 历史对话\n"
             + "\n".join(
-                f"- [{item['session_id']}] (L0 {item['memory_id'][:8]}) "
+                f"- [{item.get('session_id', '')}] (L0 {item.get('source_id') or item['memory_id'][:8]}) "
                 f"{clip(item['content'].strip(), CONVERSATION_ROW_CHARS)}"
                 for item in result["conversations"]
             )
@@ -1248,8 +1260,11 @@ def hub_recall(
 
 @hub_app.command("memory-get")
 def hub_memory_get(
+    view: str = typer.Option("exact", "--view", help="exact、current 或 history"),
+    cursor: str | None = typer.Option(None, "--cursor"),
     memory_id: str = typer.Argument(..., help="记忆完整 ID 或 >=8 位前缀（如 procedure-index 中的 id）"),
     json_out: bool = typer.Option(False, "--json", help="输出完整 JSON"),
+    purpose: str = typer.Option("auto", "--purpose", help="auto、本人点名 explicit 或查历史 history"),
     hub_dir: str | None = HubDir,
 ) -> None:
     """按记忆 ID 精确展开单条记忆的完整内容（含 procedure 完整方案、适用边界与来源）。"""
@@ -1260,10 +1275,12 @@ def hub_memory_get(
 
     async def remote() -> dict[str, Any]:
         async with make_client(hub_dir) as client:
-            return await client.get_memory(memory_id)
+            if view == "exact" and purpose == "auto" and not cursor:
+                return await client.get_memory(memory_id)
+            return await client.get_memory(memory_id, view=view, purpose=purpose, cursor=cursor)
 
     item = asyncio.run(remote())
-    if json_out:
+    if json_out or "memory_id" not in item:
         _echo(item)
         return
     proc = item.get("procedure")
@@ -1286,25 +1303,63 @@ def hub_memory_get(
     typer.echo("\n".join(lines))
 
 
+def _personal_write(hub_dir: str | None, mode: str, content: str, retry: str, **fields: Any) -> None:
+    if _excluded_at_cwd(hub_dir):
+        _echo({"skipped": "excluded"})
+        return
+    content = sanitize_text(content, redact=True)
+    if not content.strip():
+        _echo({"skipped": "private"})
+        return
+    if mode == "correct":
+        fields["replacement"] = content
+
+    async def submit() -> dict[str, Any]:
+        async with make_client(hub_dir) as client:
+            # 原号包含时间、随机消息号及目标和载荷摘要，恢复无需另存原文。
+            installation = hashlib.sha256(f"{platform.node()}:{hub_root(hub_dir)}".encode()).hexdigest()[:16]
+            endpoint = getattr(client, "expected_instance", None)
+            fingerprint = json.dumps([endpoint, getattr(client, "expected_scope", None), installation, mode, content, fields], sort_keys=True)
+            stamp = hashlib.sha256(fingerprint.encode()).hexdigest()[:24]
+            request_id = retry or f"hub-cli:{int(time.time())}:{uuid.uuid4().hex}:{stamp}"
+            pieces = request_id.split(":")
+            if len(pieces) != 4 or pieces[0] != "hub-cli" or not pieces[1].isdigit() or pieces[3] != stamp:
+                raise typer.BadParameter("请使用同一实例、原参数与原请求号恢复")
+            source = {"client": "cli-" + installation, "session": "cli", "message": request_id,
+                      "role": "user", "at": int(pieces[1])}
+            payload = dict(request_id=request_id, source=source, mode=mode, content=content,
+                           wait=True, **fields)
+            try:
+                return await client.recover_write(payload) if retry else await client.write(**payload)
+            except httpx.TransportError as exc:
+                typer.echo(f"未确认结果，请用 write-status 查询或原命令加 --retry {request_id}", err=True)
+                raise typer.Exit(1) from exc
+
+    _echo(asyncio.run(submit()))
+
+
+@hub_app.command("write-status")
+def hub_write_status(request_id: str, hub_dir: str | None = HubDir) -> None:
+    """按原号查询写入判定，不重新提交。"""
+    if _excluded_at_cwd(hub_dir):
+        _echo({"skipped": "excluded"})
+        return
+
+    async def lookup() -> dict[str, Any]:
+        async with make_client(hub_dir) as client:
+            return await client.write_status(request_id)
+
+    _echo(asyncio.run(lookup()))
+
+
 @hub_app.command("remember")
 def hub_remember(
-    content: str = typer.Argument(..., help="要长期记住的内容"),
+    content: str = typer.Argument(..., help="要长期记住的原文"),
+    retry: str = typer.Option("", "--retry", help="原请求号，先查后恢复"),
     hub_dir: str | None = HubDir,
 ) -> None:
-    """交给本机 Core 写入一条记忆（与 MCP 的 memory_add 相同，已绑定个人 scope）。"""
-    if _excluded_at_cwd(hub_dir):
-        _echo({"result": {"skipped": "excluded"}})
-        return
-    content = sanitize_text(content)
-    if not content.strip():
-        _echo({"result": {"skipped": "private"}})
-        return
-
-    async def write() -> dict[str, Any]:
-        async with make_client(hub_dir) as client:
-            return await client.write(content=content, request_id=f"hub-cli:{uuid.uuid4()}")
-
-    _echo(asyncio.run(write()))
+    """本人明确保存，按回执判断是否形成记忆。"""
+    _personal_write(hub_dir, "remember", content, retry)
 
 
 @hub_app.command("memory-list")
@@ -1341,35 +1396,22 @@ def hub_memory_list(
 def hub_memory_update(
     memory_id: str = typer.Argument(..., help="memory-list 返回的 id"),
     content: str = typer.Argument(..., help="更正后的完整内容"),
+    retry: str = typer.Option("", "--retry", help="原请求号，先查后恢复"),
     hub_dir: str | None = HubDir,
 ) -> None:
     """更正一条记忆：追加新版本，旧版本保留为历史。"""
-    if _excluded_at_cwd(hub_dir):
-        _echo({"skipped": "excluded"})
-        return
-
-    async def remote() -> dict[str, Any]:
-        async with make_client(hub_dir) as client:
-            return await client.update_memory(memory_id, content)
-
-    _echo(asyncio.run(remote()))
+    _personal_write(hub_dir, "correct", content, retry, target=memory_id)
 
 
 @hub_app.command("memory-delete")
 def hub_memory_delete(
     memory_id: str = typer.Argument(..., help="memory-list 返回的 id"),
+    retry: str = typer.Option("", "--retry", help="原请求号，先查后恢复"),
     hub_dir: str | None = HubDir,
 ) -> None:
     """删除（归档）一条当前记忆。"""
-    if _excluded_at_cwd(hub_dir):
-        _echo({"skipped": "excluded"})
-        return
-
-    async def remote() -> dict[str, Any]:
-        async with make_client(hub_dir) as client:
-            return await client.delete_memory(memory_id)
-
-    _echo(asyncio.run(remote()))
+    _personal_write(hub_dir, "archive", f"memory-delete {memory_id}", retry,
+                    target=memory_id, expected_use="normal")
 
 
 def daemon_status(root: Path) -> dict[str, Any] | None:

@@ -89,6 +89,13 @@ class Launch:
         return self.memhub("hook", self.host, "--hub-dir", str(self.hub_dir))
 
 
+def _command(argv: list[str]) -> str:
+    if sys.platform == "win32":
+        # Windows 路径保留反斜杠并整体加双引号，宿主用 sh 拆参时也不会丢失分隔符。
+        return " ".join(f'"{arg}"' if "\\" in arg or " " in arg else arg for arg in argv)
+    return shlex.join(argv)
+
+
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     backup = path.with_name(path.name + ".memhub-hub.bak")
@@ -564,7 +571,7 @@ class ClaudeStyleHooks:
     def install(self, path: Path, launch: Launch) -> None:
         data = _load_json(path)
         hooks = data.setdefault("hooks", {})
-        command = shlex.join(launch.hook())
+        command = _command(launch.hook())
         for event in ("UserPromptSubmit", "Stop"):
             entries = [e for e in hooks.get(event, []) if not self._ours(e)]
             entries.append({"hooks": [{"type": "command", "command": command}]})
@@ -598,7 +605,7 @@ class ZCodeHooks:
         hooks = data.setdefault("hooks", {})
         hooks["enabled"] = True
         events = hooks.setdefault("events", {})
-        command = shlex.join(launch.hook())
+        command = _command(launch.hook())
         for event in ("UserPromptSubmit", "Stop"):
             entries = [e for e in events.get(event, []) if not ClaudeStyleHooks._ours(e)]
             entries.append({"hooks": [{"type": "command", "command": command}]})
@@ -628,7 +635,7 @@ class CopilotHooks:
     with ``UserPromptSubmit`` and ``Stop`` command entries."""
 
     def install(self, path: Path, launch: Launch) -> None:
-        command = shlex.join(launch.hook())
+        command = _command(launch.hook())
         entry = {"type": "command", "command": command, "timeoutSeconds": 30}
         _dump_json(
             path,
@@ -653,7 +660,7 @@ class KiroHooks:
     ``UserPromptSubmit`` and ``Stop`` triggers."""
 
     def install(self, path: Path, launch: Launch) -> None:
-        command = shlex.join(launch.hook())
+        command = _command(launch.hook())
         action = {"type": "command", "command": command}
         _dump_json(
             path,
@@ -749,7 +756,7 @@ class CursorHooks:
         data = _load_json(path)
         data.setdefault("version", 1)
         hooks = data.setdefault("hooks", {})
-        command = shlex.join(launch.hook())
+        command = _command(launch.hook())
         for event in ("beforeSubmitPrompt", "stop"):
             entries = [e for e in hooks.get(event, []) if not self._ours(e)]
             entries.append({"command": command})
@@ -793,7 +800,7 @@ class TomlHooks:
 
     def install(self, path: Path, launch: Launch) -> None:
         text = self._block.sub("", path.read_text(encoding="utf-8")) if path.is_file() else ""
-        command = json.dumps(shlex.join(launch.hook()))
+        command = json.dumps(_command(launch.hook()))
         entries = "\n".join(
             f'[[hooks]]\nevent = "{event}"\ncommand = {command}\ntimeout = 45\n'
             for event in self.events
@@ -1108,9 +1115,9 @@ CLI_COMMANDS = (
 def render_skill(
     *, host: str, cli_prefix: list[str], commands: dict[str, list[str]]
 ) -> str:
-    fields: dict[str, str] = {"host": host, "cli": shlex.join(cli_prefix)}
+    fields: dict[str, str] = {"host": host, "cli": _command(cli_prefix)}
     fields.update(
-        {name.replace("-", "_"): shlex.join(argv) for name, argv in commands.items()}
+        {name.replace("-", "_"): _command(argv) for name, argv in commands.items()}
     )
     return SKILL_TEMPLATE.read_text(encoding="utf-8").format(**fields)
 

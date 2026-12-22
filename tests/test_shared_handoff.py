@@ -1,0 +1,141 @@
+"""合成个人资料经 HTTP、真实队列与存储跨端交接。"""
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from memhub.client import MemoryClient
+from memhub.hub.server import create_hub_app
+
+
+@pytest.fixture
+async def hub(tmp_path, fake_embed, fake_llm, fake_jev):
+    fake_llm.responses["extract"] = {"facts": [{"content": "青禾周五试用。", "speaker": "user"}]}
+    client = MemoryClient(storage_dir=str(tmp_path / "store"), mode="system1",
+                          embed=fake_embed, llm=fake_llm, jev=fake_jev)
+    app = create_hub_app(hub_dir=tmp_path, client=client, api_key="synthetic")
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        base_url="http://hub/v1/hub/", transport=httpx.ASGITransport(app=app),
+        headers={"Authorization": "Bearer synthetic"},
+    ) as http:
+        yield app, http
+    await client.aclose()
+
+
+def write(message, content, mode="remember", **kw):
+    return {"mode": mode, "request_id": message, "content": content, "wait": True,
+            "source": {"client": "mobile" if message == "B" else "desktop", "session": "test",
+                       "message": message, "role": "user", "at": 1797800000 if message == "1" else 1797800300, "actor": "本人"}, **kw}
+
+
+async def test_handoff(hub):
+    _, http = hub
+    original = write("1", "记住🌱青禾周五试用。", span=[3, 10])
+    receipt = (await http.post("writes", json=original)).json()
+    assert receipt["status"] == "done", receipt
+    assert (await http.get("writes/1")).json() == receipt
+    first = receipt["result"]["changes"][0]["memory_id"]
+    item = (await http.get(f"memories/{first}")).json()
+    assert item["role"] == "user" and item["actor"] == "本人" and item["fact_id"] == first
+    sid = item["source_ids"][0]
+    assert item["evidence"] == [{"source_id": sid, "span": [3, 10]}]
+    assert (await http.post("writes", json=dict(original, request_id="again"))).json()["result"]["reused"]
+    for key in ("1", "changed"):
+        wrong = dict(original, request_id=key, content="记住🌱青禾周六试用。")
+        assert (await http.post("writes", json=wrong)).status_code == 409
+    changes = [write(key, f"改到{day}", "correct", target=first, replacement=f"青禾{day}试用。")
+               for key, day in (("A", "周六"), ("B", "周日"))]
+    replies = await asyncio.gather(*(http.post("writes", json=b) for b in changes))
+    saved, conflict = sorted((r.json() for r in replies), key=lambda r: r["result"]["outcome"] != "saved")
+    second = saved["result"]["changes"][0]["memory_id"]
+    assert conflict["result"]["current"]["memory_id"] == second
+    assert (await http.post("writes", json=next(c for c in changes if c["request_id"] == saved["request_id"]))).json() == saved
+    current = (await http.get(f"memories/{first}?view=current")).json()
+    assert current["memory_id"] == second and current["fact_id"] == first
+    assert (await http.get(f"memories/{first}")).status_code == 404
+    assert (await http.get(f"memories/{first}?view=history")).status_code == 404
+    url = f"memories/{first}?view=history&purpose=history&limit=1"
+    page = (await http.get(url)).json()
+    last = (await http.get(url + "&cursor=" + page["next_cursor"])).json()
+    assert page["items"][0]["memory_id"] == second
+    assert last["next_cursor"] is None and page["truncated"]
+    assert {v["memory_id"] for v in page["items"] + last["items"]} == {first, second}
+    raw = f"conversations/{sid}?context_turns=0&start=3&end=10"
+    assert (await http.get(raw)).status_code == 404
+    anchor, = (await http.get(raw + "&purpose=history")).json()["conversations"]
+    assert anchor["is_anchor"] and anchor["content"] == "青禾周五试用。"
+    assert (await http.delete(f"memories/{second}")).status_code == 200
+    assert (await http.get(f"memories/{first}?view=current")).json() == {"state": "no_current"}
+    assert (await http.get(f"memories/{second}?purpose=explicit")).status_code == 404
+    assert (await http.get(f"memories/{second}?purpose=history")).json()["state"] == "archived"
+    assert "current" not in (await http.get("writes/" + conflict["request_id"])).json()["result"]
+    assert (await http.get("writes/1")).json() == receipt
+    assert (await http.put(f"memories/{second}", json={"content": "改周二"})).status_code == 409
+    assert "青禾" not in (await http.get("memories")).text
+    assert "青禾" not in (await http.post("recall", json={"query": "试用"})).text
+
+
+async def test_skip_replay(hub):
+    app, http = hub
+    assert "shared_memory" not in (await http.get("identity")).json()["capabilities"]
+    invalid = await http.post("writes", json={"mode": "unknown", "content": "敏感数据"})
+    assert invalid.status_code == 422 and "敏感数据" not in invalid.text
+    original = write("skip", "<private>敏感数据</private>")
+    response = (await http.post("writes", json=original)).json()
+    assert response["result"] == {"outcome": "skipped", "changes": []}
+    assert (await http.get("writes/skip")).json() == response
+    assert (await http.post("writes", json=original)).json() == response
+    assert not app.state.queue.counts().get("done")
+    assert app.state.queue._conn.execute("SELECT payload FROM hub_writes").fetchone()[0] == "{}"
+
+
+async def test_storage_gate(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEMHUB_HUB_INSTANCE_ID", "synthetic")
+    (tmp_path / "store").mkdir()
+    app = create_hub_app(hub_dir=tmp_path)
+    with pytest.raises(RuntimeError, match="inventory"):
+        async with app.router.lifespan_context(app):
+            pytest.fail("旧库不应启动")
+    assert not (tmp_path / "runtime-token").exists()
+    assert not (tmp_path / "instance-id").exists()
+    (tmp_path / "shared-memory.json").write_text(json.dumps({"format": 1, "instance_id": "old"}))
+    (tmp_path / "instance-id").write_text("old")
+    with pytest.raises(RuntimeError, match="mismatch"):
+        async with app.router.lifespan_context(app):
+            pytest.fail("预置实例不符")
+    assert (tmp_path / "instance-id").read_text() == "old"
+
+
+async def test_recall_three_groups(hub, fake_embed, monkeypatch):
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    from memhub.retrieval.reader import Reader
+    from memhub.sdk_models import ProcedureDetail, SearchMemories
+    from memhub.types import Layer, MemoryNode
+
+    app, http = hub
+    client = app.state.client
+    nodes = [
+        MemoryNode(content="测试", app_id=client.settings.default_app_id, user_id="default",
+                   kind=kind, layer=layer, embedding=fake_embed.embed_sync("测试"))
+        for kind, layer in (("fact", Layer.L1_FACT), ("identity", Layer.L2_PROFILE),
+                            ("procedure", Layer.L1_FACT))
+    ]
+    nodes[2].custom = {"procedure": asdict(ProcedureDetail(task="测试任务", solution="测试方法"))}
+    client.factory.vector.upsert(nodes)
+
+    async def ranked(**kwargs):
+        a, b, c = map(Reader.memory_node_to_item, nodes)
+        return SimpleNamespace(memories=SearchMemories(normal=[a], profile=[b], procedures=[c]))
+
+    monkeypatch.setattr(client, "search", ranked)
+    result = (await http.post("recall", json={"query": "测试", "raw_limit": 0})).json()
+    assert result["memories"]["procedures"][0]["procedure"]["solution"] == "测试方法"
+    for group in ("normal", "profile", "procedures"):
+        item, = result["memories"][group]
+        assert item["memory_at"] is None and item["role"] == "unknown"
+        assert item["state"] == "current" and item["use"] == "normal"
+        assert item["fact_id"] == item["memory_id"] and item["mood"] == "inferred"
+        assert item["source_ids"] == item["objects"] == []

@@ -114,11 +114,11 @@ def test_project_view_is_reused_until_the_store_changes(tmp_path: Path, monkeypa
     Store.generation = 2
     assert cache.get(Client, str(repo)) == (["s2"], None)
     assert cache.get(Client, "/other") == (["s3"], None)
-    assert calls == [str(repo), str(repo), "/other"]
+    assert calls == [str(repo), str(repo), str(Path("/other"))]
     expired = ProjectViewCache(max_age=0)
     expired.get(Client, "/w")
     expired.get(Client, "/w")
-    assert calls[-2:] == ["/w", "/w"]
+    assert calls[-2:] == [str(Path("/w"))] * 2
 
 
 async def test_status_separates_recall_paths_and_embedding_time(
@@ -220,18 +220,17 @@ async def test_raw_recall_reuses_retired_claims_until_a_write(
     async with app.router.lifespan_context(app), HubClient(
         base_url="http://hub", api_key="secret", transport=httpx.ASGITransport(app=app)
     ) as remote:
-        async def claims() -> list[str]:
+        async def claims():
             out = await remote.recall(query=query, limit=0, procedure_limit=0, raw_limit=1)
-            (row,) = out["conversations"]
-            assert row["memory_id"] == raw.node_id
-            return row["retired_claims"]
+            # 旧材料没有区间，不能把已撤下的措辞和原文带回自动答案。
+            assert not out["conversations"]
 
-        assert await claims() == [old.content]
-        assert await claims() == [old.content]
+        await claims()
+        await claims()
         assert claims_reads == [{old.node_id}]
 
         await remote.delete_memory(live.node_id)
-        assert sorted(await claims()) == sorted([old.content, live.content])
+        await claims()
         assert claims_reads == [{old.node_id}, {old.node_id, live.node_id}]
     await core.aclose()
 

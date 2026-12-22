@@ -486,12 +486,23 @@ function readToken() {
   const fromHash = hash.get("token");
   if (fromHash) {
     sessionStorage.setItem("hub-token", fromHash);
+    sessionStorage.setItem("hub-instance", hash.get("instance_id") || "");
+    sessionStorage.setItem("hub-app", hash.get("app_id") || "");
     history.replaceState(null, "", location.pathname);
   }
   return fromHash || sessionStorage.getItem("hub-token") || "";
 }
 
+let connected = false;
 async function api(method, path, body) {
+  if (!connected && path !== "/v1/hub/identity") {
+    const id = await api("GET", "/v1/hub/identity");
+    if (!id.instance_id || id.instance_id !== sessionStorage.getItem("hub-instance") ||
+        id.scope?.app_id !== sessionStorage.getItem("hub-app") || id.scope.user_id !== "default" ||
+        id.scope.agent_id !== "" || !Array.isArray(id.capabilities) ||
+        !id.capabilities.includes("shared_memory")) throw new Error("请从本人已启用共享记忆的 Hub 重新打开");
+    connected = true;
+  }
   const res = await fetch(path, {
     method,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -499,8 +510,9 @@ async function api(method, path, body) {
       "Authorization": "Bearer " + state.token,
       "Content-Type": "application/json",
     },
-  });
+  }).catch(err => { connected = false; throw err; });
   if (!res.ok) {
+    if ([401,403].includes(res.status) || res.status >= 500) connected = false;
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || res.status);
   }
@@ -528,6 +540,18 @@ function title(row) {
     return (m ? m[1] : row.content).trim().slice(0, 180);
   }
   return row.content;
+}
+
+async function write(mode, content, fields = {}) {
+  const request_id = "ui-" + crypto.randomUUID();
+  const client = localStorage.getItem("hub-client") || "ui-" + crypto.randomUUID();
+  localStorage.setItem("hub-client", client);
+  sessionStorage.setItem("hub-request", request_id);
+  const source = {client, session:"browser", message:request_id, role:"user", at:Math.floor(Date.now()/1000)};
+  const job = await api("POST", "/v1/hub/writes", {mode, request_id, content, source, wait:true, ...fields});
+  if (job.status !== "done" || job.result.outcome !== "saved")
+    throw new Error("未确认保存，查回执核对 " + (job.result?.outcome || job.status));
+  return job.result.changes[0];
 }
 
 async function load() {
@@ -616,6 +640,8 @@ function detail(row) {
   } else {
     html += `<pre>${esc(row.content)}</pre>`;
   }
+  html += "<h4>版本号</h4><pre>" + esc(row.id) + "</pre>";
+  if (row.kind !== "raw") html += `<button data-history="${esc(row.id)}">查此项历史</button>`;
   html += chain(row);
   const sources = row.source_ids.map(id => state.byId[id]).filter(Boolean);
   if (sources.length) {
@@ -641,7 +667,7 @@ function card(row) {
   const id = esc(row.id);
   const tools = row.is_latest ? `<div class="card-tools">
     ${row.kind !== "raw" ? `<button class="icon-btn" type="button" data-edit="${id}" title="编辑记忆" aria-label="编辑记忆">${EDIT_SVG}</button>` : ""}
-    <button class="icon-btn delete" type="button" data-del="${id}" title="删除记忆" aria-label="删除记忆">${DELETE_SVG}</button>
+    ${row.kind !== "raw" ? `<button class="icon-btn delete" type="button" data-del="${id}" title="归档记忆" aria-label="归档记忆">${DELETE_SVG}</button>` : ""}
   </div>` : "";
   return `<div class="card ${isOpen ? "open" : ""} ${row.is_latest ? "" : "old"} ${isHit ? "hit" : ""}" data-card="${esc(row.id)}">
     <div class="card-header">
@@ -682,6 +708,8 @@ function mountShell() {
             <input type="search" id="q" aria-label="搜索记忆" placeholder="搜索记忆 · 回车语义搜索">
           </div>
           <label class="chk"><input type="checkbox" id="hist"> 显示历史版本</label>
+          <button data-remember="1">记住</button>
+          <button data-receipt="1">查回执</button>
           <button data-reload="1">刷新</button>
         </div>
         <div class="summary" id="summary"></div>
@@ -832,7 +860,7 @@ async function semantic(query) {
   for (const group of Object.values(data.memories)) {
     for (const item of group) ids.add(item.memory_id);
   }
-  for (const item of data.conversations) ids.add(item.memory_id);
+  for (const item of data.conversations) ids.add(item.source_id || item.memory_id);
   state.hits = ids;
   state.semanticQuery = q;
   state.text = q;
@@ -841,7 +869,7 @@ async function semantic(query) {
 }
 
 document.addEventListener("click", async e => {
-  const t = e.target.closest("[data-project],[data-source],[data-kind],[data-toggle],[data-edit],[data-del],[data-save],[data-cancel],[data-reload]");
+  const t = e.target.closest("[data-project],[data-source],[data-kind],[data-toggle],[data-edit],[data-del],[data-save],[data-cancel],[data-history],[data-remember],[data-receipt],[data-reload]");
   if (!t) return;
   const d = t.dataset;
   try {
@@ -874,24 +902,39 @@ document.addEventListener("click", async e => {
       const id = d.cancel;
       state.editing = null;
       updateCardInPlace(id);
+    } else if (d.history) {
+      const history = await api("GET", "/v1/hub/memories/" + encodeURIComponent(d.history) + "?view=history&purpose=history");
+      alert(history.items.map(item => item.memory_id + " · " + item.content).join("\n") +
+            (history.truncated ? "\n仅显示最近一页" : ""));
+    } else if (d.remember) {
+      const content = prompt("输入要保存的原文");
+      if (!content?.trim()) return;
+      await write("remember", content);
+      await load();
+      toast("已保存");
+    } else if (d.receipt) {
+      const id = prompt("原请求号", sessionStorage.getItem("hub-request") || "");
+      if (!id) return;
+      const receipt = await api("GET", "/v1/hub/writes/" + encodeURIComponent(id));
+      alert(JSON.stringify(receipt, null, 2));
     } else if (d.reload) {
       await load();
       toast("已刷新");
     } else if (d.save) {
       const content = document.getElementById("edit-" + d.save).value;
-      const res = await api("PUT", "/v1/hub/memories/" + d.save, { content });
+      const res = await write("correct", content, {target:d.save, replacement:content});
       state.editing = null;
       state.open.delete(d.save);
       state.open.add(res.memory_id);
       await load();
-      toast("已保存为新版本，会自动同步到其他设备");
+      toast("已保存为新版本");
     } else if (d.del) {
-      if (!confirm("删除这条记忆？它会归档在历史版本里，并同步到其他设备。")) return;
-      await api("DELETE", "/v1/hub/memories/" + d.del);
+      if (!confirm("归档这条记忆？历史版本仍会保留。")) return;
+      await write("archive", "归档 " + d.del, {target:d.del, expected_use:"normal"});
       state.open.delete(d.del);
       if (state.editing === d.del) state.editing = null;
       await load();
-      toast("已删除");
+      toast("已归档");
     }
   } catch (err) {
     toast("失败：" + err.message);

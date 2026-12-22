@@ -709,16 +709,10 @@ class MemoryClient:
         nodes = self.factory.vector.get_many(where, limit=limit)
         return [Reader.memory_node_to_item(node) for node in nodes]
 
-    async def update(self, memory_id: str, content: str) -> UpdateResult:
-        """Append an explicit user correction and return its new version ID."""
+    async def _replacement(self, node, content: str):
+        # 共用原 SDK 的版本生成及方法索引，来源和用途在调用处核定。
         from dataclasses import replace
 
-        node = self.factory.vector.get(memory_id)
-        if node is None:
-            return UpdateResult(success=False, error_code=404)
-        if not content.strip() or not node.is_latest:
-            return UpdateResult(success=False, error_code=409)
-        scope = (node.app_id, node.user_id, node.agent_id)
         custom = dict(node.custom or {})
         index_text = content
         if node.kind == PROCEDURE_KIND:
@@ -726,7 +720,7 @@ class MemoryClient:
             draft = revised_procedure(node, content)
             custom["procedure"] = asdict(draft.detail())
             content, index_text = draft.content(), draft.index_text()
-        replacement = replace(
+        return replace(
             node,
             node_id=str(uuid.uuid4()),
             content=content,
@@ -743,6 +737,16 @@ class MemoryClient:
                 "explicit_update": True,
             },
         )
+
+    async def update(self, memory_id: str, content: str) -> UpdateResult:
+        """Append an explicit user correction and return its new version ID."""
+        node = self.factory.vector.get(memory_id)
+        if node is None:
+            return UpdateResult(success=False, error_code=404)
+        if not content.strip() or not node.is_latest:
+            return UpdateResult(success=False, error_code=409)
+        scope = (node.app_id, node.user_id, node.agent_id)
+        replacement = await self._replacement(node, content)
         if not self.factory.vector.apply_version_plan(
             nodes=[replacement],
             expected={node.node_id: node.revision},

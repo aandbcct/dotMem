@@ -770,25 +770,25 @@ def test_readers_keep_only_real_dialogue(tmp_path: Path) -> None:
     assert turns["cursor"][0].user == "喜欢简洁的代码"
     assert turns["hermes"][0].at == 1791000000
     assert len(turns["opencode"]) == 1 and turns["opencode"][0].user == "我喜欢用ruff做lint"
-    assert turns["opencode"][0].workspace == "/Users/me/oc"
+    assert turns["opencode"][0].workspace == str(Path("/Users/me/oc"))
     assert turns["workbuddy"][0].user == "默认用中文写技术方案"
-    assert turns["workbuddy"][0].workspace == "/Users/me/wb"
+    assert turns["workbuddy"][0].workspace == str(Path("/Users/me/wb"))
     # dsh: reasoning blocks and tool output are not kept; the tool call is a step.
     dsh = turns["dsh"][0]
     assert (dsh.user, dsh.assistant) == ("我偏好用 pnpm", "好的，记下 pnpm")
-    assert (dsh.session_id, dsh.workspace, dsh.at) == ("session-ds-1", "/Users/me/ds", 1791004001)
+    assert (dsh.session_id, dsh.workspace, dsh.at) == ("session-ds-1", str(Path("/Users/me/ds")), 1791004001)
     assert [s["tool_calls"][0]["function"]["name"] for s in dsh.steps] == ["read"]
     assert "secret tool output" not in json.dumps(dsh.messages(), ensure_ascii=False)
     # kimi-cli: the project comes from md5(work dir), the time from the session's last write.
     kimi = turns["kimi-cli"][0]
     assert (kimi.user, kimi.assistant) == ("我习惯用 just 管理任务", "收到，用 just")
-    assert (kimi.session_id, kimi.workspace, kimi.at) == ("kimi-1", "/Users/me/kimi", 1791005000)
+    assert (kimi.session_id, kimi.workspace, kimi.at) == ("kimi-1", str(Path("/Users/me/kimi")), 1791005000)
     assert "internal reasoning" not in json.dumps(kimi.messages(), ensure_ascii=False)
     # kimi-code: streamed text parts join into the step's answer; injected reminders,
     # reasoning and tool results are not conversation.
     kc = turns["kimi-code"][0]
     assert (kc.user, kc.assistant) == ("我的部署平台是 fly.io", "记下了，用 fly.io")
-    assert (kc.session_id, kc.workspace, kc.at) == ("session_kc-1", "/Users/me/kc", 1791006001)
+    assert (kc.session_id, kc.workspace, kc.at) == ("session_kc-1", str(Path("/Users/me/kc")), 1791006001)
     assert [s["tool_calls"][0]["function"]["name"] for s in kc.steps] == ["Bash"]
     dumped = json.dumps(kc.messages(), ensure_ascii=False)
     assert "hidden" not in dumped and "secret listing" not in dumped and "date" not in dumped
@@ -800,7 +800,7 @@ def test_readers_keep_only_real_dialogue(tmp_path: Path) -> None:
         assert (pi_turn.user, pi_turn.assistant) == ("我的包管理器是 uv", "记下了，用 uv")
         assert (pi_turn.session_id, pi_turn.workspace, pi_turn.at) == (
             session,
-            workspace,
+            str(Path(workspace)),
             1794144606,
         )
         assert [s["tool_calls"][0]["function"]["name"] for s in pi_turn.steps] == ["write", "edit"]
@@ -823,30 +823,30 @@ def test_readers_keep_only_real_dialogue(tmp_path: Path) -> None:
         assert isinstance(bash[0]["at"], int)
     qo = turns["qoder"][0]
     assert (qo.user, qo.assistant) == ("单元测试用 pytest -q", "收到，用 pytest -q")
-    assert (qo.session_id, qo.workspace, qo.branch) == ("qo-1", "/Users/me/qo", "main")
+    assert (qo.session_id, qo.workspace, qo.branch) == ("qo-1", str(Path("/Users/me/qo")), "main")
     assert [s["tool_calls"][0]["function"]["name"] for s in qo.steps] == ["Read"]
     assert "qoder hidden thought" not in json.dumps(qo.messages(), ensure_ascii=False)
     zc = turns["zcode"][0]
     assert (zc.user, zc.assistant) == ("构建用 cargo check", "记下 cargo check")
-    assert (zc.session_id, zc.workspace, zc.at) == ("zc-1", "/Users/me/zc", 1791007000)
+    assert (zc.session_id, zc.workspace, zc.at) == ("zc-1", str(Path("/Users/me/zc")), 1791007000)
     dumped_zc = json.dumps(zc.messages(), ensure_ascii=False)
     assert "/Users/me/zc/src/lib.rs" in dumped_zc and "ZC SECRET" not in dumped_zc
     cp = turns["copilot"][0]
     assert (cp.user, cp.assistant) == ("数据库迁移用 alembic", "好的，用 alembic")
-    assert (cp.session_id, cp.workspace, cp.branch) == ("cp-1", "/Users/me/cp", "feat/cp")
+    assert (cp.session_id, cp.workspace, cp.branch) == ("cp-1", str(Path("/Users/me/cp")), "feat/cp")
     dumped_cp = json.dumps(cp.messages(), ensure_ascii=False)
     assert "/Users/me/cp/alembic.ini" in dumped_cp
     assert "CP SECRET" not in dumped_cp and "system injection" not in dumped_cp
     assert "streaming delta ignored" not in dumped_cp
     kr = turns["kiro"][0]
     assert (kr.user, kr.assistant) == ("AWS 区域默认用 us-west-2", "记下了，us-west-2")
-    assert (kr.session_id, kr.workspace) == ("sess_kiro-1", "/Users/me/kiro")
+    assert (kr.session_id, kr.workspace) == ("sess_kiro-1", str(Path("/Users/me/kiro")))
     dumped_kr = json.dumps(kr.messages(), ensure_ascii=False)
     assert "/Users/me/kiro/infra.tf" in dumped_kr
     assert "KIRO SECRET" not in dumped_kr and "workflow notice ignored" not in dumped_kr
     cl = turns["cline"][0]
     assert (cl.user, cl.assistant) == ("前端状态管理用 zustand", "好的，用 zustand")
-    assert (cl.session_id, cl.workspace, cl.at) == ("cl-1", "/Users/me/cline", 1794146402)
+    assert (cl.session_id, cl.workspace, cl.at) == ("cl-1", str(Path("/Users/me/cline")), 1794146402)
     dumped_cl = json.dumps(cl.messages(), ensure_ascii=False)
     assert "/Users/me/cline/store.ts" in dumped_cl
     assert "CLINE SECRET" not in dumped_cl and "cline hidden reasoning" not in dumped_cl
@@ -929,7 +929,8 @@ async def test_core_auth_durable_queue_and_single_scope(
         status = await remote.status()
         assert status["memories"]["raw_by_source"] == {"codex": 1}
     assert not (tmp_path / "runtime.json").exists()
-    assert oct((tmp_path / "runtime-token").stat().st_mode & 0o777) == "0o600"
+    if os.name == "posix":
+        assert oct((tmp_path / "runtime-token").stat().st_mode & 0o777) == "0o600"
 
 
 async def test_core_serializes_concurrent_writes(tmp_path: Path) -> None:
@@ -1022,7 +1023,7 @@ async def test_open_turn_cursor_and_raw_idempotency(
     fake_llm,
     fake_jev,
 ) -> None:
-    core = _memory_client(tmp_path, fake_embed, fake_llm, fake_jev)
+    core = _memory_client(tmp_path / "hub", fake_embed, fake_llm, fake_jev)
     path = tmp_path / "ag.jsonl"
     _jsonl(
         path,
@@ -1033,8 +1034,8 @@ async def test_open_turn_cursor_and_raw_idempotency(
             {"type": "assistant", "session_id": "s", "content": "中间步骤"},
         ],
     )
-    async with _attached_core(tmp_path, core) as (_app, remote):
-        with CursorStore(tmp_path) as cursors:
+    async with _attached_core(tmp_path / "hub", core) as (_app, remote):
+        with CursorStore(tmp_path / "hub") as cursors:
             kwargs = {
                 "client": remote,
                 "source": "agentica",
@@ -1778,6 +1779,7 @@ async def _start_lifespan(app) -> None:
         pass
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="登录服务仅适用于 macOS 和 Linux")
 def test_install_service_writes_launchd_plist_or_systemd_unit(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1872,7 +1874,7 @@ def test_tool_calls_become_turn_steps_and_tool_output_is_dropped(tmp_path: Path)
     done, open_turn = build_turns(messages)
     turn = (done + [open_turn])[0]
     assert (turn.user, turn.assistant) == ("slugify does nothing", "fixed slugify")
-    assert (turn.workspace, turn.branch) == ("/proj", "fix/slug")
+    assert (turn.workspace, turn.branch) == (str(Path("/proj")), "fix/slug")
     msgs = turn.messages()
     # Tool calls are kept (the files they touch); tool output never is.
     assert [m["role"] for m in msgs] == ["user", "assistant", "assistant", "assistant"]
@@ -1906,7 +1908,7 @@ def test_tool_calls_become_turn_steps_and_tool_output_is_dropped(tmp_path: Path)
     done, open_turn = build_turns(messages)
     (turn,) = done
     assert (turn.user, turn.assistant) == ("fix the flaky test", "fixed the race")
-    assert (turn.workspace, turn.branch) == ("/repo", "fix")
+    assert (turn.workspace, turn.branch) == (str(Path("/repo")), "fix")
     msgs = turn.messages()
     assert [m["role"] for m in msgs] == ["user", "assistant", "assistant"]
     call = msgs[1]["tool_calls"][0]
@@ -1937,7 +1939,7 @@ def test_tool_calls_become_turn_steps_and_tool_output_is_dropped(tmp_path: Path)
     )
     messages, _ = SOURCE_SPECS["codex"].read(codex, 0)
     (turn,), _ = build_turns(messages)
-    assert (turn.session_id, turn.workspace, turn.branch) == ("cx", "/svc", "dev")
+    assert (turn.session_id, turn.workspace, turn.branch) == ("cx", str(Path("/svc")), "dev")
     roles = [m["role"] for m in turn.messages()]
     assert roles == ["user", "assistant", "assistant"]
     assert "xxxx" not in json.dumps(turn.messages())
@@ -1964,7 +1966,7 @@ def test_tool_calls_become_turn_steps_and_tool_output_is_dropped(tmp_path: Path)
     messages, _ = SOURCE_SPECS["codebuddy"].read(codebuddy, 0)
     _, open_turn = build_turns(messages)
     assert open_turn is not None
-    assert (open_turn.session_id, open_turn.workspace, open_turn.branch) == ("cb", "/cb", "feat/cb")
+    assert (open_turn.session_id, open_turn.workspace, open_turn.branch) == ("cb", str(Path("/cb")), "feat/cb")
     assert extract_files(open_turn.messages()) == ["src/parser.py"]
     assert "secret_body" not in json.dumps(open_turn.messages())
 
@@ -1991,7 +1993,7 @@ def test_tool_calls_become_turn_steps_and_tool_output_is_dropped(tmp_path: Path)
     messages, _ = SOURCE_SPECS["opencode"].read(opencode, 0)
     _, open_turn = build_turns(messages)
     assert open_turn is not None
-    assert (open_turn.session_id, open_turn.workspace) == ("oc-s", "/oc/repo")
+    assert (open_turn.session_id, open_turn.workspace) == ("oc-s", str(Path("/oc/repo")))
     assert extract_files(open_turn.messages()) == ["/oc/repo/out.svg"]
     assert "<svg>huge</svg>" not in json.dumps(open_turn.messages())
     assert "wrote file" not in json.dumps(open_turn.messages())
@@ -2110,7 +2112,7 @@ async def test_dual_core_digests_on_idle_and_recalls_procedures(
             assert receipt["status"] == "done"
             assert receipt["result"]["scene"] == "coding"
             proc = core.factory.vector.get(receipt["result"]["procedure_ids"][0])
-            assert proc.custom["procedure"]["workspace_id"] == "/repo"
+            assert proc.custom["procedure"]["workspace_id"] == str(Path("/repo"))
             recalled = await remote.recall(query=candidate["task"], limit=0, raw_limit=0)
             assert [m["memory_id"] for m in recalled["memories"]["procedures"]] == [
                 proc.node_id
@@ -2134,7 +2136,6 @@ async def test_auto_digest_skips_pauses_until_a_day_has_passed(
 ) -> None:
     hub = tmp_path / "hub"
     hub.mkdir()
-    write_last_digest_at(hub, time.time())
     core = MemoryClient(
         settings=Settings(storage_dir=str(hub / "store"), mode="dual"),
         embed=fake_embed,
@@ -2156,6 +2157,7 @@ async def test_auto_digest_skips_pauses_until_a_day_has_passed(
         api_key="secret", hub_dir=hub, client=core, settings=core.settings,
     )
     async with app.router.lifespan_context(app):
+        write_last_digest_at(hub, time.time())
         transport = httpx.ASGITransport(app=app)
         async with HubClient(base_url="http://hub", api_key="secret",
                              transport=transport) as remote:
@@ -2342,6 +2344,8 @@ async def test_memory_browser_groups_by_project_and_edits_through_versions(
         }),
         jev=FakeJev({"scene": "CODING"}),
     )
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    project = str(tmp_path / "repo")
     app = create_hub_app(api_key="secret", hub_dir=tmp_path / "hub", client=core,
                          settings=core.settings)
     async with app.router.lifespan_context(app):
@@ -2358,7 +2362,7 @@ async def test_memory_browser_groups_by_project_and_edits_through_versions(
                     {"role": "assistant", "content": "fixed"},
                 ],
                 session_id="codex:s1", request_id="r1", wait=True,
-                workspace_id="/w/repo", branch="main",
+                workspace_id=project, branch="main",
             )
             chat = await remote.write(
                 messages=[{"role": "user", "content": "随便聊聊"},
@@ -2372,13 +2376,13 @@ async def test_memory_browser_groups_by_project_and_edits_through_versions(
             chat_raw = chat["result"]["memory_id"]
             # The procedure carries the workspace; its dialogue and the facts
             # extracted from that dialogue inherit it through source_ids.
-            assert by_id[proc_id]["project"] == "/w/repo"
+            assert by_id[proc_id]["project"] == project
             assert by_id[proc_id]["procedure"]["task"] == candidate["task"]
-            assert by_id[coding_raw]["project"] == "/w/repo"
+            assert by_id[coding_raw]["project"] == project
             assert by_id[coding_raw]["source"] == "codex"
             coding_facts = [r for r in rows if r["kind"] == "fact"
                             and r["source_ids"] == [coding_raw]]
-            assert coding_facts and all(r["project"] == "/w/repo" for r in coding_facts)
+            assert coding_facts and all(r["project"] == project for r in coding_facts)
             assert by_id[chat_raw]["project"] == ""
             assert [r for r in rows if r["source_ids"] == [chat_raw]]
             assert all(r["project"] == "" for r in rows if r["source_ids"] == [chat_raw])
@@ -2391,16 +2395,18 @@ async def test_memory_browser_groups_by_project_and_edits_through_versions(
             assert new["is_latest"] and new["supersedes"] == [proc_id]
             assert new["procedure"]["solution"] == "Use a session-scoped lock"
             assert new["procedure"]["task"] == candidate["task"]
-            assert new["project"] == "/w/repo"
-            old = by_id[proc_id]
-            assert not old["is_latest"] and not old["deleted"]
-            assert old["superseded_by"] == [new["id"]]
+            assert new["project"] == project
+            # 自动列表不再暴露历史，显式查历史仍能看到原版。
+            assert proc_id not in by_id
+            old = await remote.relay("GET", f"/v1/hub/memories/{proc_id}?purpose=history")
+            assert old["state"] == "historical"
 
             fact_id = coding_facts[0]["id"]
             await remote.relay("DELETE", f"/v1/hub/memories/{fact_id}")
             rows = (await remote.relay("GET", "/v1/hub/memories"))["memories"]
-            gone = next(r for r in rows if r["id"] == fact_id)
-            assert not gone["is_latest"] and gone["deleted"]
+            assert not any(r["id"] == fact_id for r in rows)
+            gone = await remote.relay("GET", f"/v1/hub/memories/{fact_id}?purpose=history")
+            assert gone["state"] == "archived"
 
             with pytest.raises(httpx.HTTPStatusError) as stale:
                 await remote.relay("PUT", f"/v1/hub/memories/{proc_id}", {"content": "x"})
@@ -2627,13 +2633,13 @@ def test_hub_ui_opens_the_page_with_the_token_in_the_fragment(
     opened: list[str] = []
     monkeypatch.setattr(
         cli_hub, "resolve_hub_config",
-        lambda _dir: SimpleNamespace(base_url="http://127.0.0.1:8765", api_key="tok"),
+        lambda _dir: SimpleNamespace(base_url="http://127.0.0.1:8765", api_key="tok", instance_id="test-1", app_id="default"),
     )
     monkeypatch.setattr(cli_hub.webbrowser, "open", opened.append)
     result = runner.invoke(cli_hub.hub_app, ["ui", "--hub-dir", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert result.output.strip() == "http://127.0.0.1:8765/ui"
-    assert opened == ["http://127.0.0.1:8765/ui#token=tok"]
+    assert opened == ["http://127.0.0.1:8765/ui#token=tok&instance_id=test-1&app_id=default"]
 
 
 def test_agentica_install_replaces_the_old_two_consumers_with_one(tmp_path: Path) -> None:
@@ -3178,9 +3184,19 @@ async def test_dsh_core_watches_live_turns_and_catches_up_on_restart(
         if expected == 1:
             _zstd_jsonl(offline, _dsh_events("offline", str(tmp_path)))
 
-    jobs = rows()
-    assert [job["session_id"] for job in jobs] == ["dsh:first", "dsh:live", "dsh:offline"]
-    assert jobs[1]["messages"][0] == {"role": "user", "content": "public"}
+    # 已完成队列只留定位，正文和会话以原话为准。
+    assert all(set(job) == {"request_id"} for job in rows())
+    with sqlite3.connect(hub / "hub.db") as db:
+        ids = [json.loads(row[0])["memory_id"] for row in db.execute(
+            "SELECT result FROM hub_writes ORDER BY rowid"
+        )]
+    core = MemoryClient(settings=settings, embed=fake_embed, llm=fake_llm, jev=fake_jev)
+    try:
+        nodes = [core.factory.vector.get(sid) for sid in ids]
+        assert [n.session_id for n in nodes] == ["dsh:first", "dsh:live", "dsh:offline"]
+        assert "public" in nodes[1].content and "omit" not in nodes[1].content
+    finally:
+        await core.aclose()
 
 
 async def test_dsh_write_ids_are_stable_across_scan_batch_sizes(tmp_path: Path) -> None:
@@ -3460,6 +3476,8 @@ def test_remember_writes_through_the_core_without_a_user_id(tmp_path: Path, monk
     assert out.exit_code == 0, out.output
     assert [s["content"] for s in sent] == ["我在开发 super agent"]
     assert sent[0]["request_id"].startswith("hub-cli:")
+    assert sent[0]["mode"] == "remember" and sent[0]["wait"]
+    assert sent[0]["source"]["role"] == "user"
     assert "user_id" not in sent[0]
     assert json.loads(out.output)["status"] == "pending"
 
@@ -3594,7 +3612,7 @@ async def test_progressive_disclosure_l0_source_id_lookup_and_cli(
         short_id = l0_id[:8]
 
         expanded = await remote.get_conversation(short_id, context_turns=1)
-        assert expanded["source_id"] == short_id
+        assert expanded["source_id"] == l0_id
         assert expanded["memory_id"] == l0_id
         assert len(expanded["conversations"]) == 2
         assert [c["is_anchor"] for c in expanded["conversations"]] == [False, True]
@@ -3608,7 +3626,8 @@ async def test_progressive_disclosure_l0_source_id_lookup_and_cli(
         async def __aexit__(self, *_exc):
             return None
 
-        async def get_conversation(self, sid: str, *, context_turns: int = 1):
+        async def get_conversation(self, sid: str, *, context_turns: int = 1, purpose: str):
+            assert purpose == "auto"
             assert sid == short_id and context_turns == 1
             return expanded
 
@@ -3632,7 +3651,7 @@ def test_detect_installed_hosts_and_auto_install(tmp_path: Path, monkeypatch) ->
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True)
     (home / ".cursor").mkdir(parents=True)
-    codex_bin = bin_dir / "codex"
+    codex_bin = bin_dir / ("codex.exe" if os.name == "nt" else "codex")
     codex_bin.write_text("#!/bin/sh\n", encoding="utf-8")
     codex_bin.chmod(0o755)
 
@@ -4034,6 +4053,7 @@ async def test_scan_does_not_batch_excluded_and_public_subdirs_under_one_repo(
 
 def test_excluded_workspace_matches_subdir_worktree_and_remote(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     primary = tmp_path / "project"
     checkout = tmp_path / "checkout"
     private = primary / "nested" / "private"
@@ -4057,16 +4077,12 @@ def test_excluded_workspace_matches_subdir_worktree_and_remote(tmp_path: Path, m
     assert is_excluded_workspace(str(private), "~/project-alias/**/private")
 
 
-async def test_remembered_api_key_is_actually_stored(
+async def test_shared_hub_always_redacts_api_key(
     tmp_path: Path, fake_embed, fake_llm, fake_jev
 ) -> None:
-    """The product case: the user says "remember my key", so it must reach the store.
-
-    Automatic secret redaction is off by default, and no ``<private>`` tag is
-    involved; turning ``redact_secrets`` on is what masks it.
-    """
+    """个人 Hub 强制清除凭据，即使 SDK 的可选开关关闭。"""
     key = "sk-proj-abcdefghijklmnopqrstuvwxyz123456"
-    for enabled, expect_key in ((False, True), (True, False)):
+    for enabled in (False, True):
         hub = tmp_path / f"hub-{enabled}"
         core = _memory_client(hub, fake_embed, fake_llm, fake_jev)
         core.settings.redact_secrets = enabled
@@ -4082,11 +4098,8 @@ async def test_remembered_api_key_is_actually_stored(
                     user_id=HUB_USER_ID, limit=50, include_history=True
                 )
             )
-            if expect_key:
-                assert key in stored, "a key the user asked to remember must be kept"
-            else:
-                assert key not in stored
-                assert "<redacted type='openai_key'/>" in stored
+            assert key not in stored
+            assert "<redacted type='openai_key'/>" in stored
         await core.aclose()
 
 
@@ -4224,6 +4237,7 @@ async def test_doctor_command_and_hook_health_warning_on_failed_writes(
         empty_path = tmp_path / "empty-bin"
         empty_path.mkdir()
         monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
         monkeypatch.setenv("PATH", str(empty_path))
         monkeypatch.setenv("MEMHUB_JEV_API_KEY", "k")
         monkeypatch.setenv("MEMHUB_LLM_API_KEY", "k")
@@ -4455,7 +4469,7 @@ async def test_agentica_gateway_web_desktop_im_capture_and_sdk_exclusion(
     cli_p = write_session("default/proj-app", "uuid-cli-1", "CLI 提问", "CLI 回答", source="cli", mtime=1_794_400_010)
     web_p = write_session("default/proj-app", "s_webdesktop1", "Web/Desktop 提问", "Web/Desktop 回答", source="gateway", mtime=1_794_400_020)
     # Stale WeChat transcript under another account + active WeChat transcript under default.
-    im_sid = "agent:main:wechat:o9cq8035@im.wechat"
+    im_sid = "agent:main:wechat:o9cq8035@im.wechat".replace(":", "-" if os.name == "nt" else ":")
     write_session("llli/proj-app", im_sid, "旧微信消息", "旧回答", source="wechat", mtime=1_780_000_000)
     im_active = write_session("default/proj-app", im_sid, "新微信消息", "新回答", source="gateway", mtime=1_794_400_030)
     # Web session that moved from /w/tmp to /w/app.
@@ -4548,10 +4562,10 @@ state.byId = Object.fromEntries(state.rows.map(r => [r.id, r]));
 const raw = state.rows[0];
 const fact = { ...state.rows[1], assistant_models: ["model-one", "model-two"] };
 const attributedRaw = { ...raw, assistant_models: ["model-one", "model-two"] };
-if (!card(fact).includes('aria-label="编辑记忆"') || !card(fact).includes('aria-label="删除记忆"')) throw new Error("collapsed fact actions missing");
+if (!card(fact).includes('aria-label="编辑记忆"') || !card(fact).includes('aria-label="归档记忆"')) throw new Error("collapsed fact actions missing");
 if (card(fact).includes("model-one") || card(fact).includes("model-two")) throw new Error("model name leaked to derived card");
 if (!card(attributedRaw).includes("model-one") || !card(attributedRaw).includes("model-two")) throw new Error("raw model provenance missing");
-if (card(raw).includes("data-edit") || !card(raw).includes("data-del")) throw new Error("raw should be deletable, not editable");
+if (card(raw).includes("data-edit") || card(raw).includes("data-del")) throw new Error("raw is evidence, not a fact target");
 if (/data-(edit|del)=/.test(card({ ...fact, is_latest: false }))) throw new Error("history exposes mutations");
 if (card(raw).includes('class="model-meta"')) throw new Error("unattributed model displayed");
 

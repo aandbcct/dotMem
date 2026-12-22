@@ -28,11 +28,14 @@ from pathlib import Path
 from typing import Any
 
 from memhub.errors import IdempotencyConflictError
+from memhub.hub.intake import is_shared
+from memhub.hub.redact import sanitize_text
 
 WriteProcessor = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 IdleHook = Callable[[], Awaitable[Any]]
 
 _JOB_COLUMNS = "request_id,status,raw_only,attempts,result,error,created_at,updated_at"
+_RETRYABLE = "(error IS NULL OR error NOT LIKE 'IdempotencyConflictError:%')"
 
 
 def evidence_fingerprint(payload: dict[str, Any]) -> str:
@@ -43,11 +46,20 @@ def evidence_fingerprint(payload: dict[str, Any]) -> str:
     resolve the workspace differently (``git init`` since), and the same request
     must still be recognised as the one already stored.
     """
-    encoded = json.dumps(
-        [payload.get("content", ""), payload.get("messages"), payload.get("session_id", "")],
-        ensure_ascii=False,
-        sort_keys=True,
-    )
+    if is_shared(payload):
+        # 新协议按实际动作和来源识别；不把传输选项、可变工作区或扫描时间计入。
+        evidence = {
+            key: value for key, value in payload.items()
+            if value is not None and key not in {
+                "request_id", "raw_only", "wait", "attempts", "memory_at",
+                "workspace_id", "workspace_remote",
+            }
+        }
+        evidence.setdefault("mode", "auto")
+    else:
+        # 旧入口的指纹编码须逐字节兼容，包括空会话和缺省消息。
+        evidence = [payload.get("content", ""), payload.get("messages"), payload.get("session_id", "")]
+    encoded = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
@@ -119,7 +131,7 @@ class HubWriteQueue:
             self._conn.execute(
                 "UPDATE hub_writes SET status='pending',attempts=0,next_at=0,"
                 "error=NULL,updated_at=? WHERE status='failed' "
-                "AND (error IS NULL OR error NOT LIKE 'IdempotencyConflictError:%')",
+                f"AND {_RETRYABLE}",
                 (int(time.time()),),
             )
         self._task = asyncio.create_task(self._run(), name="memhub-hub-writer")
@@ -130,6 +142,35 @@ class HubWriteQueue:
         if self._on_idle is not None:
             self._dirty = True
             self._wake.set()
+
+    def lookup(self, request_id: str, fingerprint: str) -> dict[str, Any] | None:
+        """仅核对原号与原指纹，不改变失败状态或提炼模式。"""
+        row = self._conn.execute(
+            f"SELECT fingerprint,{_JOB_COLUMNS},{_RETRYABLE} AS retryable "
+            "FROM hub_writes WHERE request_id=?",
+            (request_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["fingerprint"] != fingerprint:
+            raise IdempotencyConflictError("request_id reused with different Hub evidence")
+        return self._job(row)
+
+    def skip(
+        self, request_id: str, fingerprint: str, result: dict[str, Any], *, raw_only: bool = False
+    ) -> dict[str, Any]:
+        """跳过也可按原号查回。空载荷只用于此类回执，不参与任务计数或提炼。"""
+        now = int(time.time())
+        with self._conn:
+            existing = self.lookup(request_id, fingerprint)
+            if existing is not None:
+                return existing
+            self._conn.execute(
+                "INSERT INTO hub_writes(request_id,fingerprint,payload,raw_only,status,"
+                "result,event_at,created_at,updated_at) VALUES (?,?,'{}',?,'done',?,?,?,?)",
+                (request_id, fingerprint, int(raw_only), json.dumps(result), now, now, now),
+            )
+            return self.get(request_id)
 
     def submit(
         self, payload: dict[str, Any], *, fingerprint: str | None = None
@@ -147,10 +188,7 @@ class HubWriteQueue:
         encoded = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
         fingerprint = fingerprint or evidence_fingerprint(payload)
         now = int(time.time())
-        row = self._conn.execute(
-            "SELECT fingerprint,status,raw_only FROM hub_writes WHERE request_id=?",
-            (request_id,),
-        ).fetchone()
+        row = self.lookup(request_id, fingerprint)
         with self._conn:
             if row is None:
                 self._conn.execute(
@@ -167,18 +205,16 @@ class HubWriteQueue:
                         now,
                     ),
                 )
-            elif row["fingerprint"] != fingerprint:
-                raise IdempotencyConflictError(
-                    "request_id reused with different Hub evidence"
-                )
             elif row["status"] == "failed":
+                if not row["retryable"]:
+                    return row
                 self._requeue("request_id=?", (request_id,), raw_only=raw_only)
             elif row["raw_only"] and not raw_only:
                 self._requeue(
                     "request_id=? AND status='done'", (request_id,), raw_only=False
                 )
                 self._conn.execute(
-                    "UPDATE hub_writes SET raw_only=0 WHERE request_id=?",
+                    "UPDATE hub_writes SET raw_only=0 WHERE request_id=? AND payload!='{}'",
                     (request_id,),
                 )
         self._wake.set()
@@ -187,7 +223,7 @@ class HubWriteQueue:
     def _requeue(self, where: str, params: tuple, *, raw_only: bool) -> int:
         cursor = self._conn.execute(
             "UPDATE hub_writes SET status='pending',attempts=0,next_at=0,error=NULL,"
-            f"raw_only=?,updated_at=? WHERE {where}",
+            f"result=NULL,raw_only=?,updated_at=? WHERE payload!='{{}}' AND {where}",
             (int(raw_only), int(time.time()), *params),
         )
         return cursor.rowcount
@@ -198,7 +234,10 @@ class HubWriteQueue:
             done = self._requeue("raw_only=1 AND status='done'", (), raw_only=False)
             # Not processed yet: switching the mode is enough. A running raw job
             # sees the change when it finishes (see ``_finish``).
-            self._conn.execute("UPDATE hub_writes SET raw_only=0 WHERE raw_only=1")
+            self._conn.execute(
+                "UPDATE hub_writes SET raw_only=0 WHERE raw_only=1 "
+                "AND status IN ('pending','running')"
+            )
         self._wake.set()
         return done
 
@@ -206,7 +245,7 @@ class HubWriteQueue:
         with self._conn:
             count = self._conn.execute(
                 "UPDATE hub_writes SET status='pending',attempts=0,next_at=0,"
-                "error=NULL,updated_at=? WHERE status='failed'",
+                f"error=NULL,updated_at=? WHERE status='failed' AND {_RETRYABLE}",
                 (int(time.time()),),
             ).rowcount
         self._wake.set()
@@ -214,11 +253,15 @@ class HubWriteQueue:
 
     def get(self, request_id: str) -> dict[str, Any]:
         row = self._conn.execute(
-            f"SELECT {_JOB_COLUMNS} FROM hub_writes WHERE request_id=?",
+            f"SELECT {_JOB_COLUMNS},{_RETRYABLE} AS retryable FROM hub_writes WHERE request_id=?",
             (request_id,),
         ).fetchone()
         if row is None:
             raise KeyError(request_id)
+        return self._job(row)
+
+    @staticmethod
+    def _job(row: sqlite3.Row) -> dict[str, Any]:
         return {
             "request_id": row["request_id"],
             "status": row["status"],
@@ -226,17 +269,18 @@ class HubWriteQueue:
             "attempts": row["attempts"],
             "result": json.loads(row["result"]) if row["result"] else None,
             "error": row["error"],
+            **({"retryable": bool(row["retryable"])} if row["status"] == "failed" else {}),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
 
     def counts(self) -> dict[str, int]:
         rows = self._conn.execute(
-            "SELECT status,COUNT(*) FROM hub_writes GROUP BY status"
+            "SELECT status,COUNT(*) FROM hub_writes WHERE payload!='{}' GROUP BY status"
         ).fetchall()
         out = {str(status): int(count) for status, count in rows}
         out["raw_only_done"] = self._conn.execute(
-            "SELECT COUNT(*) FROM hub_writes WHERE raw_only=1 AND status='done'"
+            "SELECT COUNT(*) FROM hub_writes WHERE raw_only=1 AND status='done' AND payload!='{}'"
         ).fetchone()[0]
         return out
 
@@ -296,15 +340,28 @@ class HubWriteQueue:
 
     def _finish_ok(self, request_id: str, *, raw_only: bool, result: dict) -> None:
         now = int(time.time())
+        refs = result.get("_payload_refs")
+        if refs is not None:
+            result = {k: v for k, v in result.items() if k != "_payload_refs"}
+        # 非延后任务完成后只留请求定位。旧入口尚未提供原话号时仍可按原载荷提升。
+        stored_raw = raw_only and result.get("outcome", "raw") == "raw"
+        compact = None if stored_raw and refs is None else json.dumps(
+            {**(refs or {}), "request_id": request_id}, ensure_ascii=False
+        )
         with self._conn:
             # Raw evidence stored, but extraction was requested meanwhile: run again.
             self._conn.execute(
                 "UPDATE hub_writes SET status=CASE WHEN ?=1 AND raw_only=0 "
-                "THEN 'pending' ELSE 'done' END,result=?,error=NULL,updated_at=? "
+                "THEN 'pending' ELSE 'done' END,result=CASE WHEN ?=1 AND raw_only=0 "
+                "THEN NULL ELSE ? END,raw_only=raw_only AND ?,"
+                "payload=coalesce(?,payload),error=NULL,updated_at=? "
                 "WHERE request_id=?",
                 (
-                    int(raw_only),
+                    int(stored_raw),
+                    int(stored_raw),
                     json.dumps(result, ensure_ascii=False),
+                    int(stored_raw),
+                    compact,
                     now,
                     request_id,
                 ),
@@ -315,9 +372,9 @@ class HubWriteQueue:
                 # ensures a genuinely poisoned row becomes ``max_attempts + 1`` on
                 # failure and does not loop on later writes.
                 self._conn.execute(
-                    "UPDATE hub_writes SET status='pending',next_at=0,updated_at=? "
+                    "UPDATE hub_writes SET status='pending',next_at=0,error=NULL,updated_at=? "
                     "WHERE status='failed' AND attempts=? "
-                    "AND (error IS NULL OR error NOT LIKE 'IdempotencyConflictError:%')",
+                    f"AND {_RETRYABLE}",
                     (now, self._max_attempts),
                 )
 
@@ -336,7 +393,7 @@ class HubWriteQueue:
                     "failed" if failed else "pending",
                     attempts,
                     0 if failed else time.time() + delay,
-                    f"{type(exc).__name__}: {exc}",
+                    f"{type(exc).__name__}: {sanitize_text(str(exc), redact=True)}",
                     int(time.time()),
                     request_id,
                 ),
@@ -348,7 +405,7 @@ class HubWriteQueue:
         except Exception as exc:
             # The hook's work stays queued in its own store and is retried after
             # the next write; it must never stop the intake worker.
-            self.last_idle_error = f"{type(exc).__name__}: {exc}"
+            self.last_idle_error = f"{type(exc).__name__}: {sanitize_text(str(exc), redact=True)}"
         else:
             self.last_idle_error = None
 

@@ -4,7 +4,7 @@
 import argparse
 import re
 import uuid
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,7 @@ import httpx
 
 from memhub.hub.browse import current_rows, is_excluded_workspace
 from memhub.hub.client import HubClient
-from memhub.hub.config import hub_settings
+from memhub.hub.config import hub_settings, resolve_hub_config
 from memhub.hub.redact import sanitize_text
 from memhub.tool_output import (
     ANCHOR_CHARS,
@@ -78,7 +78,7 @@ def _looks_like_l0_id(query: str) -> str:
 
 
 def _source_ref(item: dict[str, Any]) -> str:
-    """The 8-char L0 ref for a hit: ``source_node_id``, else its ``source_ids`` head.
+    """The full L0 ref for a hit: ``source_node_id``, else its ``source_ids`` head.
 
     Facts get ``custom.source_node_id`` from the reconciler, but a procedure keeps
     only ``custom.source_ids``, so keying on ``source_node_id`` alone left every
@@ -87,7 +87,7 @@ def _source_ref(item: dict[str, Any]) -> str:
     candidates = [item.get("source_node_id"), *(item.get("source_ids") or [])]
     for candidate in candidates:
         if candidate:
-            return str(candidate)[:8]
+            return str(candidate)
     return ""
 
 
@@ -99,6 +99,7 @@ def _search_rows(memories: dict[str, Any], limit: int) -> list[dict[str, Any]]:
     rows = [
         {
             "id": item.get("memory_id", ""),
+            **{k: item[k] for k in ("fact_id", "state", "use", "mood", "role", "objects") if k in item},
             "content": clip(item.get("content", ""), SEARCH_ROW_CHARS),
             "category": item.get("category", group),
             "layer": item.get("layer", ""),
@@ -134,6 +135,7 @@ def _memory_view(item: dict[str, Any]) -> dict[str, Any]:
     """
     view: dict[str, Any] = {
         "memory_id": item["memory_id"],
+        **{k: item[k] for k in ("fact_id", "state", "use", "mood", "role", "objects", "evidence") if k in item},
         "kind": item.get("kind", ""),
         "layer": item.get("layer", ""),
         "is_latest": item.get("is_latest", True),
@@ -212,6 +214,7 @@ def build_hub_mcp(
     *,
     hub_dir: str | Path | None = None,
     client: HubClient | None = None,
+    resolve_write: Callable[[str, str, str], dict | None] | None = None,
 ):
     """Build the MCP server. The Core is resolved per tool call, so a host that
     starts before ``memhub serve`` still gets working tools once the Core is up."""
@@ -222,17 +225,34 @@ def build_hub_mcp(
             "MemHub MCP requires: pip install memhub[mcp]"
         ) from exc
 
+    cached = None
+    endpoint = None
+
+    @asynccontextmanager
+    async def lifespan(_server):
+        try:
+            yield
+        finally:
+            if cached is not None:
+                await cached.aclose()
+
     @asynccontextmanager
     async def core() -> AsyncIterator[HubClient]:
         if client is not None:
             yield client
             return
-        async with HubClient.from_config(hub_dir) as connected:
-            yield connected
+        nonlocal cached, endpoint
+        config = resolve_hub_config(hub_dir)
+        if config != endpoint:
+            if cached is not None:
+                await cached.aclose()
+            cached = HubClient.from_config(hub_dir)
+            endpoint = config
+        yield cached
 
     # WARNING, not the INFO default: every tool call is an HTTP request to the Core,
     # and an INFO line per request floods the host's MCP log (stderr).
-    mcp = MCPServer("memhub-hub", log_level="WARNING")
+    mcp = MCPServer("memhub-hub", log_level="WARNING", lifespan=lifespan)
 
     async def excluded(workspace: str | None, ctx: Context) -> bool:
         rules = hub_settings(hub_dir).memhub_excluded_projects
@@ -242,45 +262,50 @@ def build_hub_mcp(
             return True
         return await roots_are_excluded(ctx, rules)
 
+    async def submit(mode: str, content: str, target: str = "", workspace: str | None = None) -> dict:
+        # 明确指令、所见版和原话位置必须由宿主确认，工具参数不能代替本人授权。
+        if resolve_write is not None:
+            payload = resolve_write(mode, content, target)
+            if not payload:
+                return {"ok": False, "error": "无法核实当前指令或目标，请本人确认。"}
+        elif mode == "remember":
+            payload = {"content": content, "request_id": f"hub-mcp:{uuid.uuid4()}"}
+        else:
+            return {"ok": False, "error": "缺少可核验的本人指令，请在本人界面操作。"}
+        if workspace:
+            payload = {**payload, "workspace_id": workspace}
+        async with core() as hub:
+            try:
+                receipt = await _call(hub.write(**payload, wait=True))
+            except httpx.TransportError:
+                return {"ok": False, "request_id": payload["request_id"],
+                        "error": "连接已断开，请用 memory_status 查原号，勿重复提交。"}
+        if receipt.get("ok") is False:
+            return receipt
+        result = receipt.get("result") or {}
+        saved = receipt["status"] == "done" and result.get("outcome") == "saved"
+        return {**receipt, "ok": saved, "hint": "已保存。" if saved else "未确认保存，请核对原号回执，勿重复提交。"}
+
     @mcp.tool(
         description=(
-            "记住用户明确要求长期保留的一件事：偏好、约定、规矩、决策"
-            "（「记住」「别忘了」「以后都按这个」）。"
-            "content 写成一条完整、可独立理解的第三人称陈述句，例如"
-            "「用户要求前端改动在真实页面里验证」。"
-            "返回 ok=true 即写入已接收，status=pending 是正常终态，后台自动抽取。"
-            "普通聊天内容由宿主 Hook 自动采集；撤销或修改旧约定请用 memory_list + memory_update。"
-            + _SCOPE_NOTE
+            "按本人原句提交，不能改写。无可核验的本人指令时只按普通材料提交。"
+            "pending 仅表示受理，只有 done 且 saved 才能确认保存。" + _SCOPE_NOTE
         )
     )
     async def memory_add(ctx: Context, content: str, workspace: str | None = None) -> dict:
         if await excluded(workspace, ctx):
             return {"ok": False, "skipped": "excluded"}
-        content = sanitize_text(content)
+        content = sanitize_text(content, redact=True)
         if not content.strip():
             return {"ok": False, "skipped": "private"}
-        scope = {"workspace_id": workspace} if workspace else {}
-        async with core() as hub:
-            receipt = await _call(
-                hub.write(content=content, request_id=f"hub-mcp:{uuid.uuid4()}", **scope)
-            )
-        if not isinstance(receipt, dict) or receipt.get("ok") is False:
-            return receipt
-        if skipped := (receipt.get("result") or {}).get("skipped"):
-            return {"ok": False, "skipped": skipped}
-        return {
-            "ok": True,
-            "request_id": receipt.get("request_id", ""),
-            "status": receipt.get("status", "pending"),
-            "hint": "写入已接收，后台会自动抽取；status=pending 是正常终态，不需要轮询或重复写入。",
-        }
+        return await submit("remember", content, workspace=workspace)
 
     @mcp.tool(
         description=(
             "语义检索当前生效的个人记忆（画像、事实、意图、工程经验）。"
             f"返回 memories 列表（最多 {SEARCH_MAX_ROWS} 条），每项含 id / content / score / layer；"
             f"content 超过 {SEARCH_ROW_CHARS} 字会截断，需要全文时用 memory_get(id)。"
-            "每轮提问注入的 <relevant-memories> 已包含相关记忆，先用注入内容，不够再查；"
+            "按当前任务需要检索；"
             "要编辑记忆请用 memory_list。" + _SCOPE_NOTE
         )
     )
@@ -295,7 +320,8 @@ def build_hub_mcp(
         return {
             "ok": True,
             "memories": _search_rows(result["memories"], limit),
-            "hint": "截断的条目用 memory_get(id) 看全文；没有匹配结果说明当前没有相关记忆。",
+            **{k: result[k] for k in ("truncated", "objects", "links") if k in result},
+            "hint": "截断的条目用 memory_get(id) 看全文；结果截断时不能推断不存在。",
         }
 
     @mcp.tool(
@@ -321,7 +347,7 @@ def build_hub_mcp(
             "某条约定时定位目标。query 为可选关键词（内容子串匹配），不传则按时间倒序返回最近 limit 条；"
             f"最多 {LIST_MAX_ROWS} 条，content 只是 {LIST_ROW_CHARS} 字预览，全文用 memory_get(id)。"
             "返回的 id 可交给 memory_update / memory_delete。"
-            "找不到匹配项时直接 memory_add 写新约定。" + _SCOPE_NOTE
+            "找不到匹配项请核对目标。" + _SCOPE_NOTE
         )
     )
     async def memory_list(ctx: Context, query: str = "", limit: int = 20, workspace: str | None = None) -> dict:
@@ -335,7 +361,7 @@ def build_hub_mcp(
         return {
             "ok": True,
             "memories": _list_rows(rows, query, limit),
-            "hint": "用返回的 id 调用 memory_update 或 memory_delete；没有匹配项时直接 memory_add 写新约定。",
+            "hint": "用返回的 id 调用 memory_update 或 memory_delete；未找到时请核对目标。",
         }
 
     @mcp.tool(
@@ -348,15 +374,7 @@ def build_hub_mcp(
     async def memory_update(ctx: Context, memory_id: str, content: str, workspace: str | None = None) -> dict:
         if await excluded(workspace, ctx):
             return {"ok": False, "skipped": "excluded"}
-        async with core() as hub:
-            result = await _call(hub.update_memory(memory_id, content))
-        if not isinstance(result, dict) or result.get("ok") is False:
-            return result
-        return {
-            "ok": True,
-            "memory_id": result.get("memory_id", ""),
-            "hint": "记忆已更正并生效。",
-        }
+        return await submit("correct", sanitize_text(content, redact=True), memory_id, workspace)
 
     @mcp.tool(
         description=(
@@ -367,15 +385,7 @@ def build_hub_mcp(
     async def memory_delete(ctx: Context, memory_id: str, workspace: str | None = None) -> dict:
         if await excluded(workspace, ctx):
             return {"ok": False, "skipped": "excluded"}
-        async with core() as hub:
-            result = await _call(hub.delete_memory(memory_id))
-        if not isinstance(result, dict) or result.get("ok") is False:
-            return result
-        return {
-            "ok": True,
-            "memory_id": result.get("memory_id", memory_id),
-            "hint": "记忆已删除。",
-        }
+        return await submit("archive", "", memory_id, workspace)
 
     @mcp.tool(
         description=(
@@ -423,13 +433,13 @@ def build_hub_mcp(
         }
 
     @mcp.tool(
-        description=("查看 Hub Core、记忆数量和写入队列状态，用于排查 memhub 自身故障。" + _SCOPE_NOTE)
+        description=("查看 Hub 状态，传 request_id 查原号回执。" + _SCOPE_NOTE)
     )
-    async def memory_status(ctx: Context, workspace: str | None = None) -> dict:
+    async def memory_status(ctx: Context, workspace: str | None = None, request_id: str = "") -> dict:
         if await excluded(workspace, ctx):
             return {"ok": False, "skipped": "excluded"}
         async with core() as hub:
-            status = await _call(hub.status())
+            status = await _call(hub.write_status(request_id) if request_id else hub.status())
         if not isinstance(status, dict) or status.get("ok") is False:
             return status
         return {**status, "hint": "状态查询不影响记忆内容。"}

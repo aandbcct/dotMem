@@ -120,6 +120,8 @@ def _run(argv: list[str]) -> dict[str, Any]:
 
 
 def _install(service: _Service, argv: list[str], root: Path, runner: Runner) -> dict[str, Any]:
+    if sys.platform == "win32":
+        raise NotImplementedError("Windows 不支持登录自启，请使用 memhub serve")
     logs = root / "logs"
     logs.mkdir(exist_ok=True)
     if sys.platform == "darwin":
@@ -148,6 +150,8 @@ def _install(service: _Service, argv: list[str], root: Path, runner: Runner) -> 
 
 
 def _uninstall(service: _Service, runner: Runner) -> dict[str, Any]:
+    if sys.platform == "win32":
+        raise NotImplementedError("Windows 不支持登录自启，请使用 memhub serve")
     if sys.platform == "darwin":
         path = launchd_plist_path(service.label)
         actions = [runner(["launchctl", "unload", str(path)])] if path.is_file() else []

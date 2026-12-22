@@ -10,6 +10,7 @@ from urllib.parse import quote
 import httpx
 
 from memhub.hub.config import resolve_hub_config
+from memhub.hub.redact import sanitize_text
 
 
 class HubClient:
@@ -27,6 +28,8 @@ class HubClient:
             raise ValueError(
                 "Hub API key missing: start local `memhub serve` or `memhub install-service`"
             )
+        self.expected_instance: str | None = None
+        self._connected = False
         self.base_url = base_url.rstrip("/")
         self._http = httpx.AsyncClient(
             base_url=self.base_url,
@@ -43,7 +46,10 @@ class HubClient:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> HubClient:
         cfg = resolve_hub_config(hub_dir)
-        return cls(base_url=cfg.base_url, api_key=cfg.api_key, transport=transport)
+        client = cls(base_url=cfg.base_url, api_key=cfg.api_key, transport=transport)
+        client.expected_instance = cfg.instance_id
+        client.expected_scope = {"app_id": cfg.app_id, "user_id": "default", "agent_id": ""}
+        return client
 
     async def __aenter__(self) -> HubClient:
         return self
@@ -52,12 +58,32 @@ class HubClient:
         await self.aclose()
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
-        response = await self._http.request(method, path, **kwargs)
-        response.raise_for_status()
+        if self.expected_instance is not None and not self._connected and path != "/v1/hub/identity":
+            await self.identity()
+        try:
+            response = await self._http.request(method, path, **kwargs)
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (401, 403) or exc.response.status_code >= 500:
+                self._connected = False
+            raise
+        except httpx.TransportError:
+            self._connected = False
+            raise
         return response.json()
 
     async def identity(self) -> dict[str, Any]:
-        return await self._request("GET", "/v1/hub/identity")
+        data = await self._request("GET", "/v1/hub/identity")
+        if self.expected_instance is not None:
+            self._connected = False
+            if (data.get("instance_id") != self.expected_instance
+                    or data.get("scope") != self.expected_scope):
+                raise RuntimeError("Hub 实例或个人分区不符")
+            capabilities = data.get("capabilities")
+            if not isinstance(capabilities, list) or "shared_memory" not in capabilities:
+                raise RuntimeError("Hub 尚未启用共享记忆")
+            self._connected = True
+        return data
 
     async def write(
         self,
@@ -73,6 +99,7 @@ class HubClient:
         branch: str | None = None,
         tool_signals: list[dict] | None = None,
         assistant_models: list[str] | None = None,
+        **operation: Any,
     ) -> dict[str, Any]:
         """Submit evidence. Returns once it is durable in the Core (a receipt with
         status ``pending``); ``wait=True`` instead blocks until it is processed."""
@@ -87,6 +114,9 @@ class HubClient:
             "workspace_id": workspace_id,
             "branch": branch,
         }
+        if operation:
+            body = {key: value for key, value in body.items() if value is not None and value != ""}
+            body.update(operation)
         if tool_signals is not None:
             body["tool_signals"] = tool_signals
         if assistant_models is not None:
@@ -94,7 +124,19 @@ class HubClient:
         return await self._request("POST", "/v1/hub/writes", json=body)
 
     async def write_status(self, request_id: str) -> dict[str, Any]:
-        return await self._request("GET", f"/v1/hub/writes/{request_id}")
+        return await self._request("GET", f"/v1/hub/writes/{quote(request_id, safe='')}")
+
+    async def recover_write(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """仅在受控恢复时调用一次。调用方须已核对原请求归属。"""
+        try:
+            receipt = await self.write_status(payload["request_id"])
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+        else:
+            if receipt["status"] != "failed" or not receipt.get("retryable"):
+                return receipt
+        return await self.write(**payload)
 
     async def extract_raw(self) -> dict[str, Any]:
         """Queue extraction for every write that was stored raw-only."""
@@ -103,10 +145,20 @@ class HubClient:
     async def retry_failed(self) -> dict[str, Any]:
         return await self._request("POST", "/v1/hub/retry")
 
-    async def get_memory(self, memory_id: str) -> dict[str, Any]:
+    async def get_memory(
+        self, memory_id: str, *, view: str = "exact", purpose: str = "auto",
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
         """Fetch one Hub memory by full ID or unique >=8-char prefix (for expanding index entries)."""
         path = f"/v1/hub/memories/{quote(memory_id.strip(), safe='')}"
-        return await self._request("GET", path)
+        params = {}
+        if view != "exact":
+            params["view"] = view
+        if purpose != "auto":
+            params["purpose"] = purpose
+        if cursor:
+            params["cursor"] = cursor
+        return await self._request("GET", path, params=params)
 
     async def recall(
         self,
@@ -116,12 +168,14 @@ class HubClient:
         raw_limit: int = 5,
         procedure_limit: int = 3,
         workspace: str | None = None,
+        purpose: str = "auto",
     ) -> dict[str, Any]:
         return await self._request(
             "POST",
             "/v1/hub/recall",
             json={
-                "query": query,
+                "query": sanitize_text(query, redact=True),
+                "purpose": purpose,
                 "limit": limit,
                 "raw_limit": raw_limit,
                 "procedure_limit": procedure_limit,
@@ -130,12 +184,12 @@ class HubClient:
         )
 
     async def get_conversation(
-        self, source_id: str, *, context_turns: int = 1
+        self, source_id: str, *, context_turns: int = 1, purpose: str = "auto"
     ) -> dict[str, Any]:
         """Fetch an L0_RAW dialogue by full ID or 8-char prefix, plus neighboring turns."""
         path = f"/v1/hub/conversations/{quote(source_id.strip(), safe='')}"
         return await self._request(
-            "GET", path, params={"context_turns": context_turns}
+            "GET", path, params={"context_turns": context_turns, "purpose": purpose}
         )
 
     async def status(self) -> dict[str, Any]:

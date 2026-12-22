@@ -1553,7 +1553,7 @@ async def scan_file(
         return excluded[ws] or not turn.user
 
     written = 0
-    with cursors.lock(source, key):
+    async with cursors.lock(source, key):
         cursor = cursors.get(source, key)
         try:
             messages, reached = spec.read(path, cursor.position if cursor else 0)
