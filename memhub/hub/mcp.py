@@ -92,7 +92,7 @@ def _source_ref(item: dict[str, Any]) -> str:
     return ""
 
 
-def _search_rows(memories: dict[str, Any], limit: int) -> list[dict[str, Any]]:
+def _search_rows(memories: dict[str, Any], limit: int, links: list[dict] | None = None) -> list[dict[str, Any]]:
     """Flatten grouped recall results into one agent-readable list with ids.
 
     Each content is clipped; ``memory_get`` returns a row in full.
@@ -100,7 +100,8 @@ def _search_rows(memories: dict[str, Any], limit: int) -> list[dict[str, Any]]:
     rows = [
         {
             "id": item.get("memory_id", ""),
-            **{k: item[k] for k in ("fact_id", "state", "use", "mood", "role", "objects") if k in item},
+            **{k: item[k] for k in ("fact_id", "state", "use", "mood", "role", "objects",
+                                     "kind", "memory_at", "path", "entities", "evidence", "actor") if k in item},
             "content": clip(item.get("content", ""), SEARCH_ROW_CHARS),
             "category": item.get("category", group),
             "layer": item.get("layer", ""),
@@ -111,7 +112,10 @@ def _search_rows(memories: dict[str, Any], limit: int) -> list[dict[str, Any]]:
         for group in _MEMORY_GROUPS
         for item in (memories.get(group) or [])
     ]
-    rows.sort(key=lambda row: row["score"], reverse=True)
+    # 服务已按遍历顺序返回路径依据，合并三组时不要让无关高分项挤掉第一跳。
+    support = list(dict.fromkeys(mid for edge in links or [] for mid in edge["basis"]))
+    order = {mid: i for i, mid in enumerate(support)}
+    rows.sort(key=lambda row: (order.get(row["id"], len(order)), -row["score"]))
     return rows[:limit]
 
 
@@ -137,7 +141,8 @@ def _memory_view(item: dict[str, Any]) -> dict[str, Any]:
     """
     view: dict[str, Any] = {
         "memory_id": item["memory_id"],
-        **{k: item[k] for k in ("fact_id", "state", "use", "mood", "role", "objects", "evidence") if k in item},
+        **{k: item[k] for k in ("fact_id", "state", "use", "mood", "role", "objects", "evidence",
+                                 "entities", "relations", "actor") if k in item},
         "kind": item.get("kind", ""),
         "layer": item.get("layer", ""),
         "is_latest": item.get("is_latest", True),
@@ -303,6 +308,8 @@ def build_hub_mcp(
                      "archive": "archived"}.get(mode, "normal")
             observe(locator, [{"id": item["memory_id"], "use": usage}
                               for item in result.get("changes", [])])
+        if result.get("outcome") == "conflict":
+            return {**receipt, "ok": False, "hint": "所见版本或状态已变，未执行。核对后由本人重新选择。"}
         return {**receipt, "ok": saved, "hint": "已保存。" if saved else "未确认保存，请核对原号回执，勿重复提交。"}
 
     @mcp.tool(
@@ -324,22 +331,33 @@ def build_hub_mcp(
             "语义检索当前生效的个人记忆（画像、事实、意图、工程经验）。"
             f"返回 memories 列表（最多 {SEARCH_MAX_ROWS} 条），每项含 id / content / score / layer；"
             f"content 超过 {SEARCH_ROW_CHARS} 字会截断，需要全文时用 memory_get(id)。"
-            "按当前任务需要检索；"
+            "object_ids 可选，传已选对象号或空数组请求辨认对象。links 按原方向，basis 对应本次条目 id。"
+            "仅自动用途，查看停用项或历史请本人使用管理页面。"
             "要编辑记忆请用 memory_list。" + _SCOPE_NOTE
         )
     )
-    async def memory_search(ctx: Context, query: str, limit: int = 10, workspace: str | None = None, locator: str = "") -> dict:
+    async def memory_search(ctx: Context, query: str, limit: int = 10, workspace: str | None = None,
+                            locator: str = "", object_ids: list[str] | None = None) -> dict:
         if await excluded(workspace, ctx):
             return {"ok": False, "skipped": "excluded"}
         limit = cap(limit, SEARCH_MAX_ROWS)
         async with core() as hub:
-            result = await _call(hub.recall(query=query, limit=limit, raw_limit=0))
+            options = {"context": {"objects": object_ids}} if object_ids is not None else {}
+            result = await _call(hub.recall(query=query, limit=limit, raw_limit=0, **options))
         if not isinstance(result, dict) or result.get("ok") is False:
             return result
+        rows = _search_rows(result["memories"], limit, result.get("links"))
+        # 本地工具总上限可能比服务三组配额更小，不能留下找不到依据的边。
+        ids = {r["id"] for r in rows}
+        links = [{**edge, "basis": basis} for edge in result.get("links", [])
+                 if (basis := [mid for mid in edge["basis"] if mid in ids])]
         return {
             "ok": True,
-            "memories": observe(locator, _search_rows(result["memories"], limit)),
-            **{k: result[k] for k in ("truncated", "objects", "links") if k in result},
+            "memories": observe(locator, rows),
+            "truncated": bool(result.get("truncated") or
+                              sum(len(result["memories"].get(k) or []) for k in _MEMORY_GROUPS) > limit),
+            **({"objects": result["objects"]} if "objects" in result else {}),
+            **({"links": links} if "links" in result else {}),
             "hint": "截断的条目用 memory_get(id) 看全文；结果截断时不能推断不存在。",
         }
 

@@ -56,7 +56,8 @@ from memhub.hub.config import (
 from memhub.hub.queue import HubWriteQueue, evidence_fingerprint
 from memhub.hub.intake import HubContext, HubWriteRequest, is_shared, locate_unattributed, prepare_write
 from memhub.hub.redact import sanitize_text
-from memhub.hub import visibility
+from memhub.hub import lookup, visibility
+from memhub.retrieval.hybrid_engine import hub_query
 from memhub.hub.sync import HubSyncer, SyncBackend, project_received
 from memhub.isolation import build_filter
 from memhub.locking import exclusive_file
@@ -902,8 +903,12 @@ def create_hub_app(
         if max(body.limit, body.procedure_limit, body.raw_limit) <= 0:
             return await recall_payload(body)
         started = time.perf_counter()
-        with capture_recall_timing() as timing:
-            out = await recall_payload(body)
+        token = hub_query.set({})
+        try:
+            with capture_recall_timing() as timing:
+                out = await recall_payload(body)
+        finally:
+            hub_query.reset(token)
         app.state.recall_history.record(time.perf_counter() - started, timing)
         return out
 
@@ -934,6 +939,7 @@ def create_hub_app(
                     user_id=HUB_USER_ID,
                     agent_ids=[""],
                     limit=search_limit,
+                    as_of=int(now),
                     procedure_limit=body.procedure_limit,
                     procedure_min_score=HUB_RECALL_MIN_SCORE,
                     profile_limit=0 if scope else HUB_RECALL_PROFILE_LIMIT,
@@ -943,7 +949,7 @@ def create_hub_app(
                 )
             ).memories
             if not body.include_stale_intentions:
-                memories.normal = _drop_stale_intentions(memories.normal, now)[: body.limit]
+                memories.normal = lookup.fresh(core_client.factory.vector, memories.normal, now, _is_stale_intention)
                 memories.proactive = _drop_stale_intentions(memories.proactive, now)
             if scope:
                 # The profile holds for every project. Another project's fact comes
@@ -956,6 +962,7 @@ def create_hub_app(
                         user_id=HUB_USER_ID,
                         agent_ids=[""],
                         limit=search_limit,
+                        as_of=int(now),
                         procedure_limit=0,
                         profile_limit=HUB_RECALL_PROFILE_LIMIT,
                         min_score=HUB_RECALL_MIN_SCORE,
@@ -966,7 +973,7 @@ def create_hub_app(
                 wider_normal = (
                     wider.normal
                     if body.include_stale_intentions
-                    else _drop_stale_intentions(wider.normal, now)
+                    else lookup.fresh(core_client.factory.vector, wider.normal, now, _is_stale_intention)
                 )
                 best = max((item.score for item in memories.normal), default=0.0)
                 seen = {item.memory_id for item in memories.normal}
@@ -979,7 +986,7 @@ def create_hub_app(
                     ],
                     key=lambda item: item.score,
                     reverse=True,
-                )[: body.limit]
+                )
         if body.raw_limit > 0:
             conversations = (
                 await core_client.search_conversation(
@@ -990,33 +997,17 @@ def create_hub_app(
                     session_ids=scope,
                 )
             ).memories
-        def public_rows():
-            vector = core_client.factory.vector
-            groups = visibility.recall_groups(vector, memories.to_dict())
-            ids = [item.memory_id for item in conversations.normal]
-            conv_dicts = []
-            if ids:
-                raws = vector.get_by_ids(ids)
-                retired = app.state.retired_claims.get(core_client, raws.values())
-                for item in conversations.normal:
-                    n = raws.get(item.memory_id)
-                    if n is None or n.node_id in retired:
-                        continue
-                    for row in visibility.fragments(vector, n, "auto"):
-                        conv_dicts.append(dict(row, score=item.score))
-            return groups, conv_dicts
-
-        groups, conv_dicts = await asyncio.to_thread(public_rows)
-        out: dict[str, Any] = {
-            "memories": groups,
-            "conversations": conv_dicts,
-            "truncated": False,
+        out = await asyncio.to_thread(
+            lookup.result, core_client, body, memories.to_dict(), conversations.normal,
+            scope, app.state.retired_claims,
+        )
+        out.update({
             "inject_policy": {
                 "max_chars": core_client.settings.hub_inject_max_chars,
                 "max_lines": core_client.settings.hub_inject_max_lines,
                 "procedure_full_score": core_client.settings.hub_procedure_full_score,
             },
-        }
+        })
         if project_view is not None:
             out["project_view"] = project_view
         warnings = health_warnings()

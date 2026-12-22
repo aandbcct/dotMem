@@ -160,11 +160,11 @@ async def test_status_separates_recall_paths_and_embedding_time(
 
         assert last["at"] > 0
         samples = last["sample_seconds"]
-        # Scoped, wider, and raw lookup each goes through Reader.embed.
-        assert samples["embedding"] == pytest.approx([0.75] * 3, abs=0.02)
+        # 每次请求的范围内、跨范围、原话检索共用同一份问题向量。
+        assert samples["embedding"] == pytest.approx([0.25] * 3, abs=0.02)
         assert len(samples["cold"]) == len(samples["warm"]) == len(samples["after_write"]) == 1
         assert samples["after_write"] == [last["seconds"]]
-        assert all(samples[k][0] >= 0.75 for k in ("warm", "after_write", "cold"))
+        assert all(samples[k][0] >= 0.25 for k in ("warm", "after_write", "cold"))
 
         monotonic = time.monotonic
         with monkeypatch.context() as clock:

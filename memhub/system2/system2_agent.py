@@ -219,12 +219,18 @@ class System2Agent:
     def current_facts(self, scope: tuple[str, str, str]) -> list[MemoryNode]:
         """Current System 1 memories with embeddings."""
         nodes = self.factory.vector.get_many(self._where(scope, [Layer.L1_FACT, Layer.L2_PROFILE]), limit=100_001)
+        from memhub.hub.visibility import available
+
+        nodes = list(available(self.factory.vector, nodes, "auto").values())
         embedded = self.factory.vector.get_by_ids([n.node_id for n in nodes])
         return [embedded.get(n.node_id, n) for n in nodes]
 
     def derived(self, scope: tuple[str, str, str], kinds: tuple[str, ...]) -> list[MemoryNode]:
         nodes = [n for n in self.factory.vector.get_many(self._where(scope, [Layer.L3_DERIVED]), limit=5000)
                  if n.kind in kinds]
+        from memhub.hub.visibility import available
+
+        nodes = list(available(self.factory.vector, nodes, "auto").values())
         embedded = self.factory.vector.get_by_ids([n.node_id for n in nodes])
         return [embedded.get(n.node_id, n) for n in nodes]
 

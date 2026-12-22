@@ -341,7 +341,8 @@ class Reconciler:
             "owner": node.owner,
             "subject": (node.custom or {}).get("subject"),
             "mood": (node.custom or {}).get("mood"),
-            "objects": (node.custom or {}).get("objects"),
+            "use": next((k for k in ("archived", "outdated", "quiet")
+                         if (node.custom or {}).get(k)), None),
             "conflicts_with": (node.custom or {}).get("conflicts_with", []),
         }
         return {key: value for key, value in material.items() if value not in (None, "", [])}
@@ -439,6 +440,11 @@ class Reconciler:
             # Procedures have their own decision stream (memhub.coding.writer).
             exclude_kinds=[PROCEDURE_KIND],
         )
+        shared = any("same_source" in item for item in meta)
+        if shared:
+            # 限制版仅供写入比较，不能以新消息复述绕过归档。
+            where.pop("is_latest")
+            where["$or"] = [{"is_latest": True}, {"archived": True}]
         embeddings: dict[str, list[float]] = {}
         near = await self._neighbours(
             where=where, meta=meta, excluded=set(exclude_ids or []), embeddings=embeddings
@@ -453,6 +459,13 @@ class Reconciler:
                     n for n in near[item["id"]] if n.node_id not in ids
                 ]
         by_id: dict[str, MemoryNode] = {n.node_id: n for ns in near.values() for n in ns}
+
+        roles = {}
+        if shared and by_id:
+            for edge in self.vector.relations(versions=by_id):
+                if edge["from_type"] == "version" and edge["to_type"] == "entity":
+                    roles.setdefault(edge["from"], []).append(
+                        {"id": edge["to"], "role": edge["relation"]})
 
         # Earlier proposals of the same write are relation targets only when similar.
         vec = {pid: np.asarray(v, dtype=float) for pid, v in embeddings.items()}
@@ -470,6 +483,7 @@ class Reconciler:
                     contexts[node.node_id] = dict(
                         self._context_node(node),
                         history_versions=self.history(node, scope)[:_HISTORY_LIMIT],
+                        **({"entities": roles[node.node_id]} if node.node_id in roles else {}),
                     )
                 opts[node.node_id] = self._option(contexts[node.node_id])
             earlier = sorted(

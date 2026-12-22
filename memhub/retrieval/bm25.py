@@ -18,7 +18,12 @@ def tokenize(text: str) -> list[str]:
     """Tokenize text into lowercased ascii words and CJK runs."""
     if not text:
         return []
-    return [tok.lower() if tok.isascii() else tok for tok in _TOKEN_RE.findall(text)]
+    terms = []
+    for tok in _TOKEN_RE.findall(text):
+        terms.append(tok.lower())
+        if not tok.isascii() and len(tok) > 2:
+            terms.extend(tok[i:i + 2] for i in range(len(tok) - 1))
+    return terms
 
 
 def compute_bm25_scores(

@@ -195,30 +195,39 @@ class Extractor:
             "Check that generated prose follows the current user's language. Use Simplified Chinese only for Chinese prose."
         )
         if shared_mode:
-            system += (
-                "\nFor EVERY candidate include message (1-based integer in the preceding header), "
-                "quote (exact contiguous source text, including punctuation), subject, "
-                "type (fact, progress, evaluation, decision or promise), and mood "
-                "(reported, possible, proposed, committed, observed or inferred). "
-                "For repeated quotes add exact adjacent before/after to disambiguate. "
-                "Headers, context, known claims and references are NOT evidence. "
-                "For an already recorded same-message claim give its known memory_id, not a new assertion. "
-                "Separate independent claims even in the same sentence. Ignore corrections to stored memory, "
-                "requests to change usage, confirmations, and assistant restatements. "
-                "Do not treat a suggestion, guess or secondhand report as an observed outcome."
+            # 共享请求的每一项都要能回到单条原话，不能混用旧版无定位的输出示例。
+            system = (
+                "Generate faithful explicit atomic candidates. 仅输出一个 JSON 对象，根只有 "
+                "facts、identity、intentions 三个数组，无结果填 []。每条记录必须在数组内，"
+                "message 为消息头里的整数编号，quote 从对应消息正文逐字复制连续原文，保留标点。"
+                "同句重复时加 before 和 after 原文定位。content 用用户语言独立交代主体、条件和否定，"
+                "保留原名、时间和理由。一次多项分别列出，不能复制示例或把上下文、标题、引用当证据。"
+                "facts 记项目、经历和具体事实，identity 只记本人稳定属性，intentions 只记本人打算。"
+                "type 取 fact/progress/evaluation/decision/promise，mood 取 reported/possible/"
+                "proposed/committed/observed/inferred。保留助手独立建议、理由与承诺，不冒充本人观点。"
+                "仅明确有效期才给 valid_from 或 valid_until (YYYY-MM-DD)。"
+                "已有主张复用 known 中的 memory_id，助手复述不算独立出处。"
+                "有明确对象才列 entities，每个 name 必须在原文，type 如 project/person/module/service/task，"
+                "role 为 subject/participant/project/task/applicable_role/mention。"
+                "有明确身份描述才给 identity:true，进展只给 role:project，不把意向当立项。"
+                "代称明确指向 context.objects 里已选实体时，name 填原文代称并给 object_id，不能猜。明确改名再给 previous_name。原文明确有方向的实体关系才给 links，两端都列入 entities。"
+                "格式示例（非证据）："
+                '{"facts":[{"message":1,"quote":"春芽是我的阅读项目。","content":"春芽是用户的阅读项目。",'
+                '"type":"fact","mood":"reported","entities":[{"name":"春芽","type":"project",'
+                '"role":"subject","identity":true}]},{"message":2,"quote":"春芽已上线。",'
+                '"content":"春芽已上线。","type":"progress","mood":"reported",'
+                '"entities":[{"name":"春芽","type":"project","role":"project"}]}],'
+                '"identity":[],"intentions":[]}。单项内可选的 links 示例：'
+                '[{"from":"甲","relation":"依赖","to":"乙"}]。'
             )
             if shared_mode == "auto":
                 system += (
-                    " Mark memory commands, refusals, pending actions, claims inside an explicit save "
-                    "request without a matching known result, and confirmations as type=context or omit. "
-                    "Never infer authorization or successful execution from assistant text. "
-                    "Keep other independent statements in that message. "
+                    "Omit refusals and transient operational action or progress narration. 只取可跨会话复用的陈述。维护指令（含要求记住的内容）、操作确认、拒绝、"
+                    "待办操作和礼貌回应省略，不得根据指令推断保存、变更或执行成功。"
+                    "同条消息另有独立陈述仍须提取。"
                 )
-            if shared_mode == "remember":
-                system += (
-                    " The user explicitly chose this text to save. Extract every stated claim regardless "
-                    "of durability or usefulness. Never execute edits to earlier memories."
-                )
+            else:
+                system += "本人明确选择保存，逐条提取选中的陈述，不筛价值，不能执行其他维护操作。"
         if feedback:
             system += f"\nA previous extraction of this source was rejected: {feedback}"
         user = f"Current time: {current_time or '(unknown)'}\n\nConversation:\n{llm_content}"

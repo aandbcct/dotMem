@@ -5,7 +5,6 @@ execution signals, and device-local file drift hints."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
 
@@ -659,7 +658,7 @@ async def test_execution_signals_wired_across_agentica_claude_codex_and_sdk_with
                             "type": "tool_use",
                             "id": "tu-9",
                             "name": "Bash",
-                            "input": {"command": "curl https://user:secretpass@api.internal/health"},
+                            "input": {"command": "curl https://user:secretpass@api.internal/health", "stdin": "PRIVATE_INPUT"},
                         }
                     ]
                 },
@@ -741,24 +740,42 @@ async def test_execution_signals_wired_across_agentica_claude_codex_and_sdk_with
         llm=FakeLLMClient({"json": {"candidates": []}}),
         jev=FakeJev({"scene": "CODING"}),
     )
+    ordinary = roots["claude-code"] / "proj" / "ordinary.jsonl"
+    _jsonl(ordinary, [
+        {"type": "user", "sessionId": "ordinary", "timestamp": "2026-11-11T09:20:00Z",
+         "message": {"content": "普通对话"}},
+        {"type": "assistant", "sessionId": "ordinary", "timestamp": "2026-11-11T09:20:01Z",
+         "message": {"content": "收到"}},
+    ])
+    submitted = []
+
+    async def inspect_wire(request):
+        if request.method == "POST" and request.url.path.endswith("/writes"):
+            submitted.append(json.loads(request.content))
+
     app = create_hub_app(api_key="secret", hub_dir=tmp_path / "hub", client=core, settings=core.settings)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with HubClient(base_url="http://hub", api_key="secret", transport=transport) as hub:
+            hub._http.event_hooks["request"].append(inspect_wire)
             with CursorStore(tmp_path / "hub") as cursors:
                 await scan_file(hub, source="claude-code", path=cc_file, cursors=cursors, complete=True)
                 await scan_file(hub, source="codex", path=cx_file, cursors=cursors, complete=True)
-            # Wait for queue worker to drain both writes.
-            for _ in range(50):
-                st = await hub.status()
-                if st["writes"].get("done", 0) >= 2:
-                    break
-                await asyncio.sleep(0.05)
+                await scan_file(hub, source="claude-code", path=ordinary, cursors=cursors, complete=True)
+            assert len(submitted) == 3
+            assert "tool_signals" not in submitted[-1]
+            for payload in submitted:
+                assert not any(secret in json.dumps(payload) for secret in ("secretpass", "sk-proj-", "PRIVATE_INPUT"))
+                assert not any(word in json.dumps(payload["messages"]) for word in ("Auth failed", "unused import", "tool_calls"))
+                assert (await app.state.queue.wait(payload["request_id"]))["status"] == "done"
 
-            raws = {
-                n.session_id: n
-                for n in core.factory.vector.get_many({"layer": Layer.L0_RAW.value}, limit=20)
-            }
+            nodes = core.factory.vector.get_many({"layer": Layer.L0_RAW.value}, limit=20)
+            assert len(nodes) == 6
+            traced = [n for n in nodes if n.custom.get("tool_signals")]
+            assert len(traced) == 2 and all(n.custom["role"] == "user" for n in traced)
+            assert all("tool_signals" not in n.custom["source"] for n in nodes)
+            assert all("tool_signals" not in n.custom for n in nodes if n.session_id == "claude-code:ordinary")
+            raws = {n.session_id: n for n in traced}
             cc_sig = raws["claude-code:cc1"].custom["tool_signals"][0]
             assert (cc_sig["call_id"], cc_sig["tool"], cc_sig["ok"]) == ("tu-9", "Bash", False)
             assert "secretpass" not in cc_sig["target"]

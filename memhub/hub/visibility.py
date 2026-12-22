@@ -27,16 +27,23 @@ def visible(node: MemoryNode, purpose: Purpose) -> bool:
     )
 
 
+def _dependencies(node):
+    custom = node.custom or {}
+    if node.layer == Layer.L3_DERIVED:
+        return [*custom.get("source_ids", []), *custom.get("member_schema_ids", [])]
+    return custom.get("depends_on", [])
+
+
 def available(vector, nodes, purpose):
     """按层批取固定依据。缺失、被替换或停用时，引用它的派生项一并撤下。"""
     roots = {n.node_id: n for n in nodes if visible(n, purpose)}
-    if purpose == "history" or not any((n.custom or {}).get("depends_on") for n in roots.values()):
+    if purpose == "history" or not any(_dependencies(n) for n in roots.values()):
         return roots
     pool = roots.copy()
     pending = roots.values()
     checked = set(roots)
     while pending:
-        ids = {mid for n in pending for mid in (n.custom or {}).get("depends_on", [])} - checked
+        ids = {mid for n in pending for mid in _dependencies(n)} - checked
         if not ids:
             break
         checked.update(ids)
@@ -47,7 +54,7 @@ def available(vector, nodes, purpose):
         # 点名只扩大所选目标的可见性，不能连带解锁另一条停用依据。
         blocked = [mid for mid, n in pool.items()
                    if any(dep not in pool or use(pool[dep]) != "normal"
-                          for dep in (n.custom or {}).get("depends_on", []))]
+                          for dep in _dependencies(n))]
         if not blocked:
             return {mid: n for mid, n in roots.items() if mid in pool}
         for mid in blocked:
@@ -66,11 +73,42 @@ def _state(node):
     return "disputed" if (node.custom or {}).get("conflicts_with") else "current"
 
 
-def items(vector, nodes, purpose):
+def endpoints(edge, kind):
+    return [edge[k] for k in ("from", "to") if edge[k + "_type"] == kind]
+
+
+def relations(vector, edges, purpose="auto", selected=(), *, scope=None):
+    """每条边只沿可用的支持和端点展开，避免把另一个被停用的对象带出。"""
+    entity_ids = {v for e in edges for v in endpoints(e, "entity")}
+    labels = vector.entity_names(list(entity_ids)) if entity_ids else {}
+    ids = {v for e in edges for v in [e["basis"], *endpoints(e, "version")]}
+    ids.update(d["basis"] for values in labels.values() for d in values)
+    nodes = vector.get_by_ids(list(ids))
+    if scope is not None:
+        nodes = {mid: n for mid, n in nodes.items() if (n.app_id, n.user_id, n.agent_id) == scope}
+    allowed = available(vector, nodes.values(), "history" if purpose == "history" else "auto")
+    if purpose == "explicit":
+        allowed.update(available(vector, [nodes[i] for i in selected if i in nodes], purpose))
+    names = {}
+    for eid, values in labels.items():
+        usable = [label for label in values if label["basis"] in allowed]
+        if usable:
+            names[eid] = dict(usable[-1], aliases=[label["name"] for label in usable])
+    valid = [e for e in edges if e["basis"] in allowed and
+             all(v in allowed for v in endpoints(e, "version")) and
+             all(v in names for v in endpoints(e, "entity"))]
+    return valid, names, allowed
+
+
+def items(vector, nodes, purpose, *, detail=False):
     """固定版与召回共用序列化。旧 SDK 的演化正文不能夹带到自动答案。"""
     if not nodes:
         return []
-    evidence = vector.evidence_for([n.node_id for n in nodes])
+    mids = [n.node_id for n in nodes]
+    evidence = vector.evidence_for(mids)
+    edges = vector.relations(versions=mids, history=purpose == "history") if detail else []
+    scope = (nodes[0].app_id, nodes[0].user_id, nodes[0].agent_id)
+    valid, labels, _ = relations(vector, edges, purpose, mids, scope=scope) if edges else ([], {}, {})
     refs = {}
     for node in nodes:
         custom = node.custom or {}
@@ -91,22 +129,36 @@ def items(vector, nodes, purpose):
             row.pop("source_node_id", None)
         row.update(fact_id=fact_id(node), role=custom.get("role", "unknown"),
                    mood=custom.get("mood", "inferred"), state=_state(node), use=use(node),
-                   objects=custom.get("objects", []), memory_at=node.memory_at, source_ids=ids)
-        for key in ("actor", "creator_id", "archived", "entities"):
+                   objects=[], memory_at=node.memory_at, source_ids=ids)
+        for key in ("actor", "creator_id", "archived"):
             if key in custom:
                 row[key] = custom[key]
         edges = [edge for edge in evidence[node.node_id] if edge["source_id"] in ids]
         if edges:
             row["evidence"] = edges
+        if detail:
+            row["relations"] = [e for e in valid if node.node_id in [e["basis"], *endpoints(e, "version")]]
+            attach_entities(row, row["relations"])
+            for role in row.get("entities", []):
+                role["type"] = labels[role["id"]]["type"]
         rows.append(row)
     return rows
+
+
+def attach_entities(row, edges):
+    roles = [{"id": e["to"], "role": e["relation"]} for e in edges if
+             e["from_type"] == "version" and e["from"] == row["memory_id"]
+             and e["to_type"] == "entity" and not e.get("revoked")]
+    row["objects"] = list(dict.fromkeys(r["id"] for r in roles))
+    if roles:
+        row["entities"] = roles
 
 
 def detail(vector, node, view, purpose, limit, cursor):
     if view == "exact":
         if not available(vector, [node], purpose):
             raise HTTPException(404, "memory not found")
-        return items(vector, [node], purpose)[0]
+        return items(vector, [node], purpose, detail=True)[0]
     if view == "history" and purpose != "history":
         raise HTTPException(404, "memory not found")
     ids = vector.fact_versions(fact_id(node))
@@ -120,7 +172,7 @@ def detail(vector, node, view, purpose, limit, cursor):
             if heads:
                 raise HTTPException(404, "memory not found")
             return {"state": "no_current"}
-        rows = items(vector, shown, purpose)
+        rows = items(vector, shown, purpose, detail=True)
         if len(heads) > 1 or rows[0]["state"] == "disputed":
             return {"state": "disputed", "items": rows}
         return rows[0]
@@ -130,11 +182,11 @@ def detail(vector, node, view, purpose, limit, cursor):
         if cursor not in positions:
             raise HTTPException(422, "unknown history cursor")
         versions = versions[positions[cursor] + 1:]
-    return {"items": items(vector, versions[:limit], purpose), "truncated": len(versions) > limit,
+    return {"items": items(vector, versions[:limit], purpose, detail=True), "truncated": len(versions) > limit,
             "next_cursor": versions[limit - 1].node_id if len(versions) > limit else None}
 
 
-def fragments(vector, node, purpose, start=None, end=None):
+def fragments(vector, node, purpose, start=None, end=None, *, batch=None):
     """先按固定版的证据区间扣除不可见部分，再切原文，保留原坐标。"""
     if not visible(node, purpose):
         return []
@@ -145,14 +197,17 @@ def fragments(vector, node, purpose, start=None, end=None):
     custom = node.custom or {}
     source = custom.get("source", {})
     blocked = []
-    if custom.get("maintenance") and purpose == "auto":
+    if custom.get("maintenance") and purpose != "history" and not (purpose == "explicit" and start is not None):
         blocked.extend(custom.get("instructions", [[0, len(node.content)]]))
     if purpose != "history":
-        claims = vector.source_claims(node.node_id)
+        claims = vector.source_claims(node.node_id) if batch is None else batch[0][node.node_id]
         refs = source.get("references") or []
         ids = [claim["memory_id"] for claim in [*claims, *refs]]
-        targets = vector.get_by_ids(ids) if ids else {}
-        allowed = available(vector, targets.values(), "auto")
+        if batch is None:
+            targets = vector.get_by_ids(ids) if ids else {}
+            allowed = available(vector, targets.values(), "auto")
+        else:
+            allowed = batch[1]
         # 只有本人选中的区间可以放宽，不能靠点开同一条原话解锁邻项。
         selected = available(vector, targets.values(), purpose) if purpose == "explicit" and start is not None else {}
         for claim in claims:
@@ -172,13 +227,3 @@ def fragments(vector, node, purpose, start=None, end=None):
                          **({"actor": source["actor"]} if "actor" in source else {})})
         left = max(left, stop)
     return rows
-
-
-def recall_groups(vector, groups):
-    """按同批实际命中项取元数据，保留混排分数与方法字段。"""
-    nodes = vector.get_by_ids([row["memory_id"] for group in groups.values() for row in group])
-    shown = available(vector, nodes.values(), "auto")
-    rows = {item["memory_id"]: item for item in items(vector, list(shown.values()), "auto")}
-    for key, group in groups.items():
-        groups[key] = [dict(rows[r["memory_id"]], score=r["score"]) for r in group if r["memory_id"] in rows]
-    return groups

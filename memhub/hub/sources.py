@@ -276,7 +276,7 @@ def _error_preview(raw: Any) -> str:
             if isinstance(loaded, dict):
                 return _error_preview(loaded)
         text = raw
-    cleaned = _clean_text(text)
+    cleaned = sanitize_text(_clean_text(text), redact=True)
     if not cleaned:
         return ""
     lines = [
@@ -1506,7 +1506,7 @@ def build_turns(messages: list[Message]) -> tuple[list[Turn], Turn | None]:
                 continue
             if (current.session_id != msg.session_id
                     or (turn_id and msg.turn_id and turn_id != msg.turn_id)
-                    or (msg.role == "user" and (
+                    or (msg.role == "user" and msg.text and (
                         (current.assistant and (not turn_id or turn_id != msg.turn_id))
                         or bool(current.user) != bool(sanitize_text(msg.text))))):
                 turns.append(current)
@@ -1633,7 +1633,7 @@ async def resolve_prompt(hub_dir: str | Path | None, locator: str, mode: str, qu
             msg = messages[0]
             if msg.session_id != session or msg.at is None:
                 return None
-            if any(m.role in ("user", "turn/end") or m.final for m in messages[1:]):
+            if any((m.role == "user" and m.text) or m.role == "turn/end" or m.final for m in messages[1:]):
                 return None
             rules = hub_settings(hub_dir).memhub_excluded_projects
             if any(is_excluded_workspace(ws, rules) for ws in (workspace, msg.workspace) if ws):
@@ -1688,6 +1688,22 @@ async def _submit_turn(client: HubWriter, turn: Turn, cursors: CursorStore, sour
                 workspace_id=turn.workspace_path or turn.workspace or workspace)
     if turn.assistant_model:
         body["assistant_models"] = [turn.assistant_model]
+    if turn.signals:
+        # 仅在本机解析执行信号。非结构化补丁不能作为命令摘要发送。
+        steps = sanitize_messages(turn.steps, redact=True) or []
+        for step in steps:
+            for call in step.get("tool_calls", []):
+                fn = call["function"]
+                try:
+                    fn["arguments"] = json.loads(fn["arguments"])
+                except json.JSONDecodeError:
+                    fn["arguments"] = {}
+        signals = extract_tool_signals(steps, extra=turn.signals)
+        if signals:
+            body["tool_signals"] = [
+                {k: _public(v) if isinstance(v, str) else v for k, v in signal.items()}
+                for signal in signals
+            ]
     if all(record["at"] is not None for record in records):
         body.update(mode="auto", source=session, messages=records)
     else:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 from memhub.providers.llm import chunk_text_for_llm
+from memhub.storage.relations import ROLES
 
 
 def _locate(text, item):
@@ -34,7 +35,7 @@ class SourceTurn:
         self.key = key
         self.selected = span if payload["mode"] == "remember" else None
         self.context = payload.get("context")
-        self.claims = {r.node_id: vector.source_claims(r.node_id) for r in raws}
+        self.claims = vector.claim_sets([r.node_id for r in raws], support_only=True)
         self.known = vector.get_by_ids([c["memory_id"] for cs in self.claims.values() for c in cs])
         self.parts = []
         self.shared = dict(request_id=payload["request_id"], mode=payload["mode"],
@@ -140,6 +141,31 @@ class SourceTurn:
             if len(match) == 1 and match[0]["span"][0] < span[1] and match[0]["span"][1] > span[0]:
                 self.part(raw, match[0]["span"], self.known[match[0]["memory_id"]], reused=True)
                 continue
+            # 名称和方向只能从本条出处核实，不能把上下文、其他消息或模型给的 ID 当证据。
+            quote = raw.content[slice(*span)]
+            entities = []
+            for e in item["entities"] if isinstance(item.get("entities"), list) else []:
+                if not isinstance(e, dict) or not all(
+                    isinstance(e.get(k), str) and e[k].strip() for k in ("name", "type", "role")
+                ) or e["name"] not in quote or e["role"] not in ROLES:
+                    continue
+                entity = {k: e[k] for k in ("name", "type", "role")}
+                if e.get("object_id") in ((self.context or {}).get("objects") or []):
+                    entity["object_id"] = e["object_id"]
+                if e.get("identity") is True and item["kind"] != "intention" and item.get("mood") != "possible":
+                    entity["identity"] = True
+                previous = e.get("previous_name")
+                if isinstance(previous, str) and previous and previous in quote and source["role"] == "user":
+                    entity["previous_name"] = previous
+                entities.append(entity)
+            names = {e["name"] for e in entities}
+            proposed = item["links"] if isinstance(item.get("links"), list) else []
+            links = [{k: link[k] for k in ("from", "relation", "to")}
+                     for link in proposed
+                     if isinstance(link, dict) and all(isinstance(link.get(k), str) and link[k]
+                         for k in ("from", "relation", "to"))
+                     and link["from"] in names and link["to"] in names and link["relation"] in quote]
+            item.update(entities=entities, links=links)
             role = source["role"]
             mood = item.get("mood")
             if mood not in ("reported", "possible", "proposed", "committed", "observed", "inferred"):
@@ -163,14 +189,27 @@ class SourceTurn:
 
     def protect(self, ops, meta):
         """自动材料不能执行维护操作，也不能把未决替换降为独立当前值。"""
+        chosen = [(op.decision.get("target") or {}).get("choice") for op in ops]
+        targets = self.vector.get_by_ids([tid for tid in chosen if tid and tid != "NONE"])
         retired = set()
         blocked = set()
-        for op, item in zip(ops, meta, strict=True):
+        for op, item, tid in zip(ops, meta, chosen, strict=True):
             pid = op.proposal_ids[0]
             if op.op == "SKIP" and op.memory_id in item["same_source"]:
                 op.expected_revisions = {}
+            old = targets.get(tid)
+            if old and tid not in item["same_source"] and (
+                (old.custom or {}).get("archived") or (old.custom or {}).get("outdated")
+            ):
+                if op.op == "SKIP":
+                    op.expected_revisions = {}
+                elif op.update_type != "SUPPLEMENT" or "effective" in op.decision:
+                    # 关系待核时只收紧原话区间，不能把它伪装成支持旧版的证据。
+                    blocked.add(pid)
+                    self.shared["evidence"].append(dict(
+                        memory_id=tid, source_id=item["source_ids"][0], span=item["span"], supports=False))
             stale_link = any(t in self.known and not self.known[t].is_latest for t in op.target_ids)
-            unsafe = (op.op in ("DELETE", "INVALID", "NEED_CONTEXT")
+            unsafe = (pid in blocked or op.op in ("DELETE", "INVALID", "NEED_CONTEXT")
                       or "effective" in op.decision or blocked.intersection(op.target_ids)
                       or (stale_link and op.op != "SKIP")
                       or retired.intersection(op.supersedes)
@@ -195,6 +234,11 @@ class SourceTurn:
             if op.op == "SKIP":
                 node = resolved.get(op.memory_id) or targets[op.memory_id]
                 resolved[pid] = node
+                if (not node.is_latest or (node.custom or {}).get("outdated")) and node.node_id not in item["same_source"]:
+                    self.shared["evidence"].append(dict(memory_id=node.node_id, source_id=raw.node_id,
+                                                        span=span, supports=not item["depends_on"]
+                                                        and item["speaker"] != "assistant"))
+                    continue
                 if node.node_id in item["same_source"]:
                     claim = next(c for c in self.claims[raw.node_id] if c["memory_id"] == node.node_id)
                     self.part(raw, claim["span"], node, reused=True)
@@ -209,6 +253,11 @@ class SourceTurn:
                 custom = node.custom
                 custom.update(fact_id=node.node_id, source_node_id=raw.node_id,
                               mood=item["mood"], role=item["speaker"])
+                if item["entities"]:
+                    self.shared.setdefault("candidates", []).append(dict(
+                        basis=node.node_id, entities=item["entities"], links=item["links"]))
+                    if self.context and self.context.get("objects"):
+                        self.shared["selected"] = self.context["objects"]
                 if isinstance(item.get("subject"), str):
                     custom["subject"] = item["subject"]
                 if item["depends_on"]:

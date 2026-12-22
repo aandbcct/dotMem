@@ -391,7 +391,10 @@
     border: none;
     background: #f8fafc;
   }
-  .actions { display: flex; gap: 8px; margin-top: 12px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  #inspection { overflow-wrap: anywhere; }
+  #inspection .body { padding: 14px 16px; }
+  #inspection small { color: var(--dim); }
   .empty {
     color: var(--muted);
     padding: 64px 20px;
@@ -549,12 +552,18 @@ async function write(mode, content, fields = {}) {
   sessionStorage.setItem("hub-request", request_id);
   const source = {client, session:"browser", message:request_id, role:"user", at:Math.floor(Date.now()/1000)};
   const job = await api("POST", "/v1/hub/writes", {mode, request_id, content, source, wait:true, ...fields});
+  if (job.result?.outcome === "conflict") {
+    const current = job.result.current;
+    throw new Error("版本、状态或关联已变，未执行。请重新选择。" +
+      (current ? "\n当前版本 " + current.memory_id + " · " + current.use + "\n" + current.content : ""));
+  }
   if (job.status !== "done" || job.result.outcome !== "saved")
     throw new Error("未确认保存，查回执核对 " + (job.result?.outcome || job.status));
   return job.result.changes[0];
 }
 
 async function load() {
+  dismissInspection();
   const data = await api("GET", "/v1/hub/memories");
   state.rows = data.memories;
   state.byId = Object.fromEntries(state.rows.map(r => [r.id, r]));
@@ -641,7 +650,9 @@ function detail(row) {
     html += `<pre>${esc(row.content)}</pre>`;
   }
   html += "<h4>版本号</h4><pre>" + esc(row.id) + "</pre>";
-  if (row.kind !== "raw") html += `<button data-history="${esc(row.id)}">查此项历史</button>`;
+  if (row.kind !== "raw") html += `<div class="actions">
+    <button data-inspect="${esc(row.id)}">管理用途与关联</button>
+    <button data-history="${esc(row.id)}">查此项历史</button></div>`;
   html += chain(row);
   const sources = row.source_ids.map(id => state.byId[id]).filter(Boolean);
   if (sources.length) {
@@ -707,11 +718,14 @@ function mountShell() {
             ${SEARCH_SVG}
             <input type="search" id="q" aria-label="搜索记忆" placeholder="搜索记忆 · 回车语义搜索">
           </div>
-          <label class="chk"><input type="checkbox" id="hist"> 显示历史版本</label>
+          <label class="chk"><input type="checkbox" id="hist"> 含历史与归档</label>
+          <button data-named="1" title="输入名称或描述后点名查找，含不再主动提及的事项">点名查询</button>
+          <button data-version="1">按版本查</button>
           <button data-remember="1">记住</button>
           <button data-receipt="1">查回执</button>
           <button data-reload="1">刷新</button>
         </div>
+        <section id="inspection" aria-live="polite"></section>
         <div class="summary" id="summary"></div>
         <div id="list"></div>
       </div>
@@ -740,11 +754,14 @@ function mountShell() {
   });
   document.getElementById("hist").addEventListener("change", e => {
     state.history = e.target.checked;
+    dismissInspection();
+    state.hits = null;
     render();
   });
 }
 
 function onSearchInput(val) {
+  dismissInspection();
   state.text = val;
   if (state.hits && val.trim() !== state.semanticQuery) {
     state.hits = null;
@@ -754,6 +771,7 @@ function onSearchInput(val) {
 }
 
 function clearSearch() {
+  dismissInspection();
   state.hits = null;
   state.semanticQuery = "";
   state.text = "";
@@ -845,17 +863,161 @@ function render(resetScroll = false) {
   renderContent(resetScroll);
 }
 
-async function semantic(query) {
+// 点名及历史只展示本次返回的片段，不合并到普通浏览列表或本地搜索。
+let inspectionTurn = 0;
+function dismissInspection() {
+  inspectionTurn++;
+  const panel = document.getElementById("inspection");
+  if (panel) {
+    panel.innerHTML = "";
+    panel.onclick = null;
+  }
+}
+
+async function inspectVersion(id, purpose, history = false, cursor = "") {
+  dismissInspection();
+  const turn = inspectionTurn;
+  const params = new URLSearchParams({purpose, view:history ? "history" : "exact"});
+  if (cursor) params.set("cursor", cursor);
+  const data = await api("GET", "/v1/hub/memories/" + encodeURIComponent(id) + "?" + params);
+  if (turn === inspectionTurn) showInspection(history ? data : {items:[data]}, purpose, "", id);
+}
+
+const usages = {quiet:"不主动提及", normal:"正常", archived:"已归档", outdated:"已过时"};
+const states = {current:"当前", historical:"历史版本", disputed:"说法有分歧", archived:"已归档", outdated:"已过时"};
+const actions = {quiet:"不再主动提及", resume:"恢复使用", outdated:"标为过时", archive:"归档", correct:"更正"};
+
+function showInspection(data, purpose, query, id) {
+  const panel = document.getElementById("inspection");
+  const items = data.items || Object.values(data.memories).flat();
+  const handlers = [];
+  function button(label, onClick) {
+    const index = handlers.push(onClick) - 1;
+    return `<button data-action="${index}">${esc(label)}</button>`;
+  }
+  async function change(mode, content, fields) {
+    await write(mode, content, fields);
+    await load();
+    toast("已保存");
+  }
+  function control(item, mode) {
+    return button(actions[mode], () => {
+      const target = item.memory_id;
+      if (mode === "correct") {
+        const text = prompt("输入新的完整说法", item.content);
+        if (!text?.trim()) return;
+        return change(mode, text, {target, replacement:text,
+          ...(item.use === "outdated" ? {expected_use:"outdated"} : {})});
+      }
+      const label = mode === "resume" && item.use === "archived" ?
+        "原说法仍适用，恢复为新版本（不连带恢复其他条目）" : actions[mode];
+      if (confirm(label + "？\n" + item.content))
+        return change(mode, label + " " + target, {target, expected_use:item.use});
+    });
+  }
+  function relation(edge) {
+    const {revoked, ...before} = edge;
+    const target = edge.basis;
+    const label = edge.from + " → " + edge.relation + " → " + edge.to;
+    const update = (after, title) => {
+      if (!confirm(title + "？\n" + label + "\n仅影响依据 " + target)) return;
+      return change("relink", title + " " + label, {target, before:revoked ? null : before, after});
+    };
+    const tools = revoked ? button("恢复这条关联", () => update(before, "恢复关联")) :
+      button("改关系或角色", () => {
+        const value = prompt("按依据填写关系。结构角色可用 subject、participant、project、task、applicable_role、mention", edge.relation);
+        if (value?.trim() && value.trim() !== edge.relation)
+          return update({...before, relation:value.trim()}, "将关系改为 " + value.trim());
+      }) + (edge.from_type === "entity" && edge.to_type === "entity" ?
+        button("调换方向", () => update({...before, from:edge.to, to:edge.from}, "调换方向")) : "") +
+      button("撤销这份依据", () => update(null, "撤销关联"));
+    return `<p>${revoked ? "已撤销 · " : ""}${esc(label)}<br><small>支持版 ${esc(target)}</small></p><div class="actions">${tools}</div>`;
+  }
+  let html = `<div class="body"><strong>${purpose === "history" ? "含历史与归档" : purpose === "explicit" ? "本人点名" : "检索结果"}</strong>　
+    ${button("关闭", dismissInspection)}`;
+  if (data.truncated) html += "<p>结果不完整，不能据此判断唯一或不存在。</p>";
+  if (data.objects?.length === 0) html += "<p>本次未找到对象依据。</p>";
+  for (const o of data.objects || []) {
+    html += `<h4>${esc(o.name)} · ${esc(o.id)}</h4>${esc(o.snippet)} <small>依据 ${esc(o.basis)}</small>
+      ${button("查看身份依据", () => inspectVersion(o.basis, purpose))}
+      ${button("按此对象查询", () => semantic(query, purpose, o.id))}`;
+  }
+  for (const e of data.links || []) {
+    html += `<p>${esc(e.from_name)} → ${esc(e.relation)} → ${esc(e.to_name)} <small>依据 ${esc(e.basis.join("、"))}</small></p>`;
+  }
+  panel.innerHTML = html + "</div>";
+  if (!items.length && !data.conversations?.length) panel.firstElementChild.insertAdjacentHTML("beforeend", "<p>本次未返回相关条目。</p>");
+  for (const item of items) {
+    const mid = item.memory_id;
+    const tools = [];
+    if (!id) tools.push(button("查看用途与关联", () => inspectVersion(mid, purpose)));
+    tools.push(button("版本历史", () => inspectVersion(mid, "history", true)));
+    if (item.state !== "historical" && item.kind !== "raw") {
+      const allowed = {normal:["correct","quiet","outdated","archive"], quiet:["correct","resume","outdated","archive"],
+                       archived:["resume"], outdated:["correct"]};
+      for (const mode of allowed[item.use] || []) tools.push(control(item, mode));
+    }
+    for (const entity of item.entities || []) {
+      if ((entity.type !== "project" && entity.role !== "project") || item.state !== "current") continue;
+      tools.push(button("归档项目 " + entity.id, () => {
+        if (confirm("归档项目 " + entity.id + " 和项目专属条目？其他独立事项只移除关联。"))
+          return change("archive_project", "归档项目 " + entity.id, {object_id:entity.id});
+      }));
+    }
+    for (const evidence of item.evidence || []) {
+      if (!evidence.source_id || !evidence.span) continue;
+      tools.push(button("查看原话 " + evidence.span.join("–"), async () => {
+        const [start,end] = evidence.span;
+        const params = new URLSearchParams({purpose, start, end, context_turns:0});
+        const source = await api("GET", "/v1/hub/conversations/" + encodeURIComponent(evidence.source_id) + "?" + params);
+        alert(source.conversations.map(c => c.content).join("\n"));
+      }));
+    }
+    panel.insertAdjacentHTML("beforeend", `<article class="body">
+      <h4>${esc(states[item.state])} · ${esc(usages[item.use])} · ${esc(day(item.memory_at))}</h4>
+      <pre>${esc(item.content)}</pre><small>版本 ${esc(mid)}　${esc(item.path?.join(" → "))}</small>
+      <div class="actions">${tools.join("")}</div>
+      ${(item.relations || []).map(edge => item.state === "current" && item.use === "normal" ? relation(edge) :
+        `<p>${esc(edge.from)} → ${esc(edge.relation)} → ${esc(edge.to)}${edge.revoked ? "（已撤销）" : ""}</p>`).join("")}</article>`);
+  }
+  for (const row of data.conversations || [])
+    panel.insertAdjacentHTML("beforeend", `<div class="body"><h4>原话 · ${esc(row.role)}</h4><pre>${esc(row.content)}</pre></div>`);
+  if (data.next_cursor) panel.insertAdjacentHTML("beforeend",
+    button("更早的版本", () => inspectVersion(id, "history", true, data.next_cursor)));
+  panel.onclick = async e => {
+    const action = e.target.dataset.action;
+    if (action === undefined) return;
+    e.target.disabled = true;
+    try { await handlers[action](); }
+    catch (err) { alert("失败：" + err.message); }
+    finally { e.target.disabled = false; }
+  };
+  document.getElementById("main-scroll").scrollTop = 0;
+}
+
+async function semantic(query, purpose = "auto", objectId = "") {
   const q = query.trim();
-  if (!q) return;
+  if (!q) return toast("请先输入名称或描述");
+  if (state.history) purpose = "history";
+  dismissInspection();
+  const turn = inspectionTurn;
   toast("正在检索…");
   const data = await api("POST", "/v1/hub/recall", {
     query: q,
+    purpose,
+    ...(objectId ? {context:{objects:[objectId]}} : {}),
     limit: 20,
     raw_limit: 5,
     procedure_limit: 10,
     workspace: state.project === "*" ? null : state.project,
   });
+  if (turn !== inspectionTurn) return;
+  if (purpose !== "auto" || data.objects || data.links || data.truncated) {
+    state.hits = null;
+    renderContent(false);
+    showInspection(data, purpose, q);
+    return;
+  }
   const ids = new Set();
   for (const group of Object.values(data.memories)) {
     for (const item of group) ids.add(item.memory_id);
@@ -869,7 +1031,7 @@ async function semantic(query) {
 }
 
 document.addEventListener("click", async e => {
-  const t = e.target.closest("[data-project],[data-source],[data-kind],[data-toggle],[data-edit],[data-del],[data-save],[data-cancel],[data-history],[data-remember],[data-receipt],[data-reload]");
+  const t = e.target.closest("[data-project],[data-source],[data-kind],[data-toggle],[data-edit],[data-del],[data-save],[data-cancel],[data-history],[data-remember],[data-receipt],[data-reload],[data-version],[data-inspect],[data-named]");
   if (!t) return;
   const d = t.dataset;
   try {
@@ -902,10 +1064,13 @@ document.addEventListener("click", async e => {
       const id = d.cancel;
       state.editing = null;
       updateCardInPlace(id);
-    } else if (d.history) {
-      const history = await api("GET", "/v1/hub/memories/" + encodeURIComponent(d.history) + "?view=history&purpose=history");
-      alert(history.items.map(item => item.memory_id + " · " + item.content).join("\n") +
-            (history.truncated ? "\n仅显示最近一页" : ""));
+    } else if (d.named) {
+      await semantic(document.getElementById("q").value, "explicit");
+    } else if (d.version) {
+      const id = prompt("输入所见版本号。查归档项请先勾选「含历史与归档」。");
+      if (id?.trim()) await inspectVersion(id.trim(), state.history ? "history" : "explicit");
+    } else if (d.inspect || d.history) {
+      await inspectVersion(d.inspect || d.history, d.history ? "history" : "explicit", !!d.history);
     } else if (d.remember) {
       const content = prompt("输入要保存的原文");
       if (!content?.trim()) return;
@@ -937,7 +1102,7 @@ document.addEventListener("click", async e => {
       toast("已归档");
     }
   } catch (err) {
-    toast("失败：" + err.message);
+    alert("失败：" + err.message);
   }
 });
 

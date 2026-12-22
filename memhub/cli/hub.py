@@ -1196,6 +1196,8 @@ def hub_recall(
     context_turns: int = typer.Option(
         1, "--context-turns", help="按 --source-id 展开时附带同会话前后轮数"
     ),
+    span: tuple[int, int] | None = typer.Option(None, "--span", help="原话证据的码点起止位置，右端不含"),
+    object_ids: list[str] | None = typer.Option(None, "--object-id", help="已选对象完整 ID，可重复"),
     limit: int = typer.Option(10, "--limit"),
     raw_limit: int = typer.Option(5, "--raw-limit"),
     workspace: str = typer.Option("", "--workspace", "-w", help="限定项目路径并返回项目约定视图"),
@@ -1205,6 +1207,8 @@ def hub_recall(
 ) -> None:
     """同时检索当前记忆和历史对话 Evidence，或按 --source-id 展开 L0 原话。"""
     target_id = source_id.strip()
+    if span and not target_id:
+        raise typer.BadParameter("--span 需要 --source-id")
     if not target_id and not query.strip():
         raise typer.BadParameter("请提供 query 检索词或 --source-id")
     if _excluded_at_cwd(hub_dir, workspace):
@@ -1216,7 +1220,8 @@ def hub_recall(
         async def fetch_source() -> dict[str, Any]:
             async with make_client(hub_dir) as client:
                 return await client.get_conversation(
-                    target_id, purpose=purpose, context_turns=max(0, min(context_turns, CONTEXT_MAX_TURNS))
+                    target_id, purpose=purpose, context_turns=max(0, min(context_turns, CONTEXT_MAX_TURNS)),
+                    **({"span": span} if span else {}),
                 )
 
         result = asyncio.run(fetch_source())
@@ -1240,6 +1245,8 @@ def hub_recall(
     async def search() -> dict[str, Any]:
         async with make_client(hub_dir) as client:
             kw: dict[str, Any] = {"query": query, "limit": limit, "raw_limit": raw_limit}
+            if object_ids:
+                kw["context"] = {"objects": object_ids}
             if purpose != "auto":
                 kw["purpose"] = purpose
             if workspace:
@@ -1251,12 +1258,30 @@ def hub_recall(
         _echo(result)
         return
     sections = []
+    if result.get("truncated"):
+        sections.append("结果已截断，不能据此判断唯一或不存在。")
+    if "objects" in result:
+        sections.append("## 匹配对象\n" + ("\n".join(
+            f"- {o['name']} [{o['id']}] {o['snippet']}（{o['basis']}）" for o in result["objects"]
+        ) or "本次未返回对象依据。"))
+    if result.get("links"):
+        sections.append("## 关系与依据\n" + "\n".join(
+            f"- {e['from_name']} → {e['relation']} → {e['to_name']}（{', '.join(e['basis'])}）"
+            for e in result["links"]
+        ))
     view_text, _ = format_project_view(result.get("project_view"))
     if view_text:
         sections.append(f"## 项目约定与目录\n{view_text}")
     memories = format_memories(result["memories"]).strip()
     if memories:
         sections.append(f"## 记忆\n{memories}")
+        references = [
+            f"- {item['memory_id']} [{item['state']} / {item['use']}] {_one_line(item['content'], 60)}"
+            for group in result["memories"].values() for item in group
+            if item.get("state") and (result.get("links") or item["state"] != "current" or item["use"] != "normal")
+        ]
+        if references:
+            sections.append("## 版本与状态\n" + "\n".join(references))
     if result["conversations"]:
         sections.append(
             "## 历史对话\n"
@@ -1296,6 +1321,8 @@ def hub_memory_get(
         return
     proc = item.get("procedure")
     header = f"[{item.get('kind') or item.get('layer')}] id={item.get('memory_id')}"
+    if item.get("state"):
+        header += f" [{item['state']} / {item['use']}]"
     if not item.get("is_latest", True):
         header += " (历史旧版本)"
     lines = [header]
@@ -1311,6 +1338,9 @@ def hub_memory_get(
     src = item.get("source_node_id") or next(iter(item.get("source_ids") or []), "")
     if src:
         lines.append(f"Source: L0 {str(src)[:8]} ({src})")
+    for edge in item.get("relations", []):
+        lines.append(("已撤销 " if edge.get("revoked") else "关联 ") + json.dumps(
+            {k: v for k, v in edge.items() if k != "revoked"}, ensure_ascii=False))
     typer.echo("\n".join(lines))
 
 
@@ -1407,11 +1437,58 @@ def hub_memory_list(
 def hub_memory_update(
     memory_id: str = typer.Argument(..., help="memory-list 返回的 id"),
     content: str = typer.Argument(..., help="更正后的完整内容"),
+    outdated: bool = typer.Option(False, "--outdated", help="本人已查明所选末版已过时"),
     retry: str = typer.Option("", "--retry", help="原请求号，先查后恢复"),
     hub_dir: str | None = HubDir,
 ) -> None:
     """更正一条记忆：追加新版本，旧版本保留为历史。"""
-    _personal_write(hub_dir, "correct", content, retry, target=memory_id)
+    _personal_write(hub_dir, "correct", content, retry, target=memory_id,
+                    **({"expected_use": "outdated"} if outdated else {}))
+
+
+@hub_app.command("memory-use")
+def hub_memory_use(
+    memory_id: str = typer.Argument(..., help="本人所见完整版本号"),
+    action: str = typer.Argument(..., help="quiet、resume、outdated 或 archive"),
+    expected_use: str = typer.Option(..., "--expected-use", help="所见 use，恢复时为 quiet 或 archived"),
+    retry: str = typer.Option("", "--retry"),
+    hub_dir: str | None = HubDir,
+) -> None:
+    """按本人所见版本及用途停用、恢复、标记过时或归档。"""
+    if action not in ("quiet", "resume", "outdated", "archive"):
+        raise typer.BadParameter("无效的用途操作")
+    _personal_write(hub_dir, action, f"memory-use {memory_id} {action}", retry,
+                    target=memory_id, expected_use=expected_use)
+
+
+@hub_app.command("memory-relink")
+def hub_memory_relink(
+    memory_id: str = typer.Argument(..., help="支持此关系的完整版本号"),
+    before: str = typer.Option("null", "--before", help="所见单边 JSON，仅恢复时省略"),
+    after: str = typer.Option("null", "--after", help="修正后单边 JSON，撤销时省略"),
+    retry: str = typer.Option("", "--retry"),
+    hub_dir: str | None = HubDir,
+) -> None:
+    """只修正、撤销或恢复所选版本支持的一条关联。"""
+    try:
+        old, new = json.loads(before), json.loads(after)
+    except json.JSONDecodeError as exc:
+        raise typer.BadParameter("关联必须是单边 JSON") from exc
+    if old is None and new is None:
+        raise typer.BadParameter("请指定所见关联或要恢复的关联")
+    _personal_write(hub_dir, "relink", f"memory-relink {memory_id}", retry,
+                    target=memory_id, before=old, after=new)
+
+
+@hub_app.command("archive-project")
+def hub_archive_project(
+    object_id: str = typer.Argument(..., help="所选项目的实体号，不是工作目录"),
+    retry: str = typer.Option("", "--retry"),
+    hub_dir: str | None = HubDir,
+) -> None:
+    """归档项目及专属条目，保留其他项目的独立记录。"""
+    _personal_write(hub_dir, "archive_project", f"archive-project {object_id}", retry,
+                    object_id=object_id)
 
 
 @hub_app.command("memory-delete")
