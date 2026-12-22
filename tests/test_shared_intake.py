@@ -160,3 +160,16 @@ def test_image_json_does_not_expand_partial_selection():
     saved = _prepare({**SINGLE, "mode": "remember", "content": data, "span": [0, len(data)]})
     assert saved["span"] == [0, len(saved["content"])]
     assert "a" * 512 not in saved["content"]
+
+def test_denied_spans_follow_server_cleaning():
+    text = f"🌱{KEY}。请记住周五。采购完成。"
+    start = text.index("请")
+    message = dict(ORIGIN, content=text, denied_spans=[[start, start + 6]])
+    body = dict(request_id="deny", source=SESSION, messages=[message])
+    cleaned, = _prepare(body)["messages"]
+    a, b = cleaned["denied_spans"][0]
+    assert KEY not in cleaned["content"] and cleaned["content"][a:b] == "请记住周五。"
+    for fields in (dict(role="assistant"), dict(denied_spans=[[False, 1]]),
+                   dict(denied_spans=[[0, len(text)+1]])):
+        with pytest.raises(ValidationError):
+            _prepare(dict(body, messages=[dict(message, **fields)]))

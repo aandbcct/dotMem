@@ -79,7 +79,8 @@ _TARGET_INSTRUCTIONS = (
     "Select a target only when this proposal repeats, replaces, negates, retracts or conflicts with it, "
     "or is an older report of that same state. Match the SAME dimension: a residence state targets a "
     "residence state, never a move event. A distinct completed event, a new dimension, an explicit "
-    "limited exception or a complementary detail is NONE, even when the topic is related."
+    "limited exception or a complementary detail is NONE, even when the topic is related. "
+    "A project milestone never replaces the project definition or an unrelated milestone."
 )
 # Instructions of the target/action/coverage questions plus JSON framing.
 _QUESTION_OVERHEAD = 4000
@@ -467,6 +468,15 @@ class Reconciler:
                     roles.setdefault(edge["from"], []).append(
                         {"id": edge["to"], "role": edge["relation"]})
 
+            # 只有该版本自身定义的名称才是身份依据，进度与身份可能指向同一对象。
+            names = self.vector.entity_names({r["id"] for rs in roles.values() for r in rs})
+            for mid, entities in roles.items():
+                for entity in entities:
+                    for term in names[entity["id"]]:
+                        if term["basis"] == mid:
+                            entity.update(name=term["name"], type=term["type"], identity=True)
+                            break
+
         # Earlier proposals of the same write are relation targets only when similar.
         vec = {pid: np.asarray(v, dtype=float) for pid, v in embeddings.items()}
         for pid in vec:
@@ -616,7 +626,20 @@ class Reconciler:
         if chunks:
             await asyncio.gather(*(decide(c) for c in chunks))
         result = [op for op in ops if op is not None]
-        for op in result:
+        for op, item in zip(result, meta, strict=True):
+            if shared:
+                pid = item["id"]
+                # 同批已复用的提议继承原作者和身份，不能借复述绕过保护。
+                contexts[pid] = contexts[op.memory_id] if op.op == "SKIP" else item
+                for target in op.supersedes:
+                    prior = contexts[target]
+                    identities = {(e["type"], e["name"]) for e in prior.get("entities", [])
+                                  if e.get("identity")}
+                    incoming = {(e["type"], e.get("previous_name", e["name"]))
+                                for e in item["entities"] if e.get("identity") or e.get("previous_name")}
+                    if ((item["speaker"] == "assistant" and prior.get("owner") == "user")
+                            or not identities.issubset(incoming)):
+                        op.decision["effective"] = "RAW_ONLY"
             if op.op == "ADD":
                 op.embedding = embeddings.get(op.proposal_ids[0])
         return result

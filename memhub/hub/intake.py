@@ -48,11 +48,16 @@ def _check_span(span: Span | None, content: str) -> None:
 class _Message(_Origin):
     content: Id
     references: list[_Reference] | None = None
+    denied_spans: list[Span] | None = None
 
     @model_validator(mode="after")
     def check_references(self):
         if self.references and self.role != "assistant":
             raise ValueError("only assistant messages can carry references")
+        if self.denied_spans is not None and self.role != "user":
+            raise ValueError("only user messages can carry denied_spans")
+        for span in self.denied_spans or ():
+            _check_span(span, self.content)
         for ref in self.references or ():
             _check_span(ref.span, self.content)
         return self
@@ -204,11 +209,16 @@ def prepare_write(payload: dict) -> dict | None:
         cleaned = []
         for message in messages:
             refs = message.get("references") or []
-            text, spans = sanitize_spans(message["content"], [ref.get("span") for ref in refs])
+            denied = message.get("denied_spans") or []
+            text, spans = sanitize_spans(message["content"], denied or [ref.get("span") for ref in refs])
             if not text.strip():
                 continue
-            item = {k: v for k, v in message.items() if k != "references" and v is not None}
+            item = {k: v for k, v in message.items() if k not in ("references", "denied_spans") and v is not None}
             item["content"] = text
+            if denied:
+                remaining = [span for span in spans if text[slice(*span)].strip()]
+                if remaining:
+                    item["denied_spans"] = remaining
             if refs:
                 mapped = [
                     dict(ref, span=span) if span else {"memory_id": ref["memory_id"]}

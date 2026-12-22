@@ -75,6 +75,8 @@ class SourceTurn:
             header = dict(message=index, role=source["role"], at=raw.memory_at,
                           known=known, references=source.get("references", []),
                           maintenance=raw.custom.get("maintenance", False))
+            if source.get("denied_spans"):
+                header["denied_spans"] = source["denied_spans"]
             prefix = json.dumps(header, ensure_ascii=False)
             for chunk in chunk_text_for_llm(raw.content[start:end], budget):
                 block = prefix + "\n[" + source["role"] + "]: " + chunk
@@ -129,6 +131,8 @@ class SourceTurn:
             else:
                 self.part(raw, [start, stop])
                 continue
+            if any(a < span[1] and b > span[0] for a, b in source.get("denied_spans", ())):
+                continue
             if raw.custom.get("maintenance") and any(
                 a < span[1] and b > span[0] for a, b in raw.custom.get("instructions", [[start, stop]])
             ):
@@ -152,7 +156,8 @@ class SourceTurn:
                 entity = {k: e[k] for k in ("name", "type", "role")}
                 if e.get("object_id") in ((self.context or {}).get("objects") or []):
                     entity["object_id"] = e["object_id"]
-                if e.get("identity") is True and item["kind"] != "intention" and item.get("mood") != "possible":
+                if (e.get("identity") is True and item["kind"] != "intention"
+                        and item.get("type", "fact") == "fact" and item.get("mood") != "possible"):
                     entity["identity"] = True
                 previous = e.get("previous_name")
                 if isinstance(previous, str) and previous and previous in quote and source["role"] == "user":

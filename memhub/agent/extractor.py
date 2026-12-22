@@ -197,34 +197,26 @@ class Extractor:
         if shared_mode:
             # 共享请求的每一项都要能回到单条原话，不能混用旧版无定位的输出示例。
             system = (
-                "Generate faithful explicit atomic candidates. 仅输出一个 JSON 对象，根只有 "
-                "facts、identity、intentions 三个数组，无结果填 []。每条记录必须在数组内，"
-                "message 为消息头里的整数编号，quote 从对应消息正文逐字复制连续原文，保留标点。"
-                "同句重复时加 before 和 after 原文定位。content 用用户语言独立交代主体、条件和否定，"
-                "保留原名、时间和理由。一次多项分别列出，不能复制示例或把上下文、标题、引用当证据。"
-                "facts 记项目、经历和具体事实，identity 只记本人稳定属性，intentions 只记本人打算。"
-                "type 取 fact/progress/evaluation/decision/promise，mood 取 reported/possible/"
-                "proposed/committed/observed/inferred。保留助手独立建议、理由与承诺，不冒充本人观点。"
-                "仅明确有效期才给 valid_from 或 valid_until (YYYY-MM-DD)。"
-                "已有主张复用 known 中的 memory_id，助手复述不算独立出处。"
-                "有明确对象才列 entities，每个 name 必须在原文，type 如 project/person/module/service/task，"
-                "role 为 subject/participant/project/task/applicable_role/mention。"
-                "有明确身份描述才给 identity:true，进展只给 role:project，不把意向当立项。"
-                "代称明确指向 context.objects 里已选实体时，name 填原文代称并给 object_id，不能猜。明确改名再给 previous_name。原文明确有方向的实体关系才给 links，两端都列入 entities。"
-                "格式示例（非证据）："
-                '{"facts":[{"message":1,"quote":"春芽是我的阅读项目。","content":"春芽是用户的阅读项目。",'
-                '"type":"fact","mood":"reported","entities":[{"name":"春芽","type":"project",'
-                '"role":"subject","identity":true}]},{"message":2,"quote":"春芽已上线。",'
-                '"content":"春芽已上线。","type":"progress","mood":"reported",'
-                '"entities":[{"name":"春芽","type":"project","role":"project"}]}],'
-                '"identity":[],"intentions":[]}。单项内可选的 links 示例：'
-                '[{"from":"甲","relation":"依赖","to":"乙"}]。'
+                "Generate faithful explicit atomic candidates. 只返回 JSON 对象，根为三个数组："
+                "facts（事实、进度、评价）、identity（本人稳定属性）、intentions（本人打算），无则 []。"
+                "每项必填 message（消息头整数编号）、quote（该消息正文连续原句，重复则附 before 和 after 定位）、"
+                "content（用用户语言写清主体、条件、时间、否定及不确定性）、"
+                "type（fact/progress/evaluation/decision/promise）、mood（reported/possible/proposed/committed/observed/inferred）。"
+                "同句中可分别更正的主张必须分项，各保留自己的原句，必要时共用引句。已有项引用 known 的 memory_id。"
+                "保留犹豫与当时感受，不推断稳定属性。助手只取独立建议、理由、承诺，不取复述。"
+                "可选 valid_from、valid_until 仅填明确日期 YYYY-MM-DD。"
+                "对象用 entities 数组，元素含 name（引句原名）、type（如 project/person/module/service）、"
+                "role（subject/participant/project/task/applicable_role/mention）。"
+                "仅定义身份的陈述给 identity:true；进度用 type=progress，所属项目用 role=project，不新建身份。"
+                "明确改名才给 previous_name；代称明确对应 context.objects 才给 object_id。"
+                "有向关系逐边列在 links 数组，from 和 to 均为本项实体原名，relation 逐字取原文谓语。"
+                "上下文、消息头和引用不作独立证据。"
             )
             if shared_mode == "auto":
                 system += (
-                    "Omit refusals and transient operational action or progress narration. 只取可跨会话复用的陈述。维护指令（含要求记住的内容）、操作确认、拒绝、"
-                    "待办操作和礼貌回应省略，不得根据指令推断保存、变更或执行成功。"
-                    "同条消息另有独立陈述仍须提取。"
+                    "Omit refusals. 维护指令及其要求保存或修改的内容、操作确认、待确认、拒绝和礼貌回应均省略。"
+                    "denied_spans 是已拒批的正文码点区间，左闭右开。不要据此推断事实或操作成功。"
+                    "同条消息其余独立陈述照常提取，引句不得混入指令。"
                 )
             else:
                 system += "本人明确选择保存，逐条提取选中的陈述，不筛价值，不能执行其他维护操作。"

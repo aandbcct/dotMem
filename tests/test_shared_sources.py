@@ -198,3 +198,87 @@ async def test_correction_instruction_in_turn_not_fact(client, fake_llm):
     assert len(result["changes"]) == 1
     assert client.factory.vector.get(result["changes"][0]["memory_id"]).content == "另一个项目暂停。"
     assert client.factory.vector.get(receipt["changes"][0]["memory_id"]).is_latest
+
+
+async def test_denied_overlap_cannot_add_or_support(client, fake_llm):
+    instruction, separate = "请记住周五交付。", "设备已到货。"
+    sample = turn(instruction + separate, "操作已拒绝。")
+    sample["messages"][0]["denied_spans"] = [[0, len(instruction)]]
+    sample["messages"][1]["role"] = "assistant"
+    fake_llm.responses["extract"] = {"facts": [
+        fact("周五交付。"), fact(instruction + separate), fact(separate),
+        fact("操作已拒绝。", 2, type="context"),
+    ]}
+    raw = await process_write(client, dict(sample, raw_only=True))
+    refs = raw["_payload_refs"]
+    assert client.factory.vector.get(refs["raw_ids"][0]).content == instruction + separate
+    result = await process_write(client, dict(refs, request_id="one"))
+    only, = result["changes"]
+    assert client.factory.vector.get(only["memory_id"]).content == separate
+    assert len(fake_llm.calls) == 1 and "denied_spans" in fake_llm.calls[0]["user"]
+    assert (await process_write(client, dict(sample, request_id="scan")))["reused"]
+    sample["messages"][0].pop("denied_spans")
+    assert (await process_write(client, dict(sample, request_id="changed")))["outcome"] == "conflict"
+
+
+async def test_cannot_retroactively_deny_completed_selection(client, fake_llm):
+    sample = turn("周五交付。")
+    fake_llm.responses["extract"] = {"facts": [fact("周五交付。")]}
+    saved, = (await process_write(client, select(sample)))["changes"]
+    sample["messages"][0]["denied_spans"] = [[0, 5]]
+    assert (await process_write(client, sample))["outcome"] == "conflict"
+    assert client.factory.vector.get(saved["memory_id"]).is_latest
+
+
+@pytest.mark.parametrize("same_batch", [False, True])
+async def test_assistant_cannot_retire_user_claim(client, fake_llm, fake_jev, same_batch):
+    client.writer.agent.reconciler.relation_threshold = -1
+    first, reply = "邀请函还没有寄出。", "邀请函已寄出。"
+    if same_batch:
+        sample = turn(first, reply)
+        target, pid = "p0", "p1"
+        facts = [fact(first), fact(reply, 2, speaker="user")]
+    else:
+        fake_llm.responses["extract"] = {"facts": [fact(first)]}
+        target = (await process_write(client, turn(first)))["changes"][0]["memory_id"]
+        sample = turn(reply, key="answer")
+        pid, facts = "p0", [fact(reply, speaker="user")]
+    sample["messages"][-1]["role"] = "assistant"
+    fake_llm.responses["extract"] = {"facts": facts}
+    fake_jev.responses = {pid+":target": target, pid+":action": "ADD_OVERRIDE"}
+    result = await process_write(client, sample)
+    assert result["outcome"] == "ambiguous"
+    assert len(result["changes"]) == int(same_batch)
+    current = client.factory.vector.get(result["changes"][0]["memory_id"] if same_batch else target)
+    assert current.is_latest and current.content == first
+
+
+async def test_identity_cannot_be_replaced_by_milestone(client, fake_llm, fake_jev):
+    client.writer.agent.reconciler.relation_threshold = -1
+    name = dict(name="星图", type="project", role="subject", identity=True)
+    intro = "星图是我的观测项目。"
+    fake_llm.responses["extract"] = {"facts": [fact(intro, type="fact", entities=[name])]}
+    target = (await process_write(client, turn(intro)))["changes"][0]["memory_id"]
+    fake_jev.responses = {"p0:target": target, "p0:action": "ADD_OVERRIDE"}
+    for i, term in enumerate((name, dict(name, name="星图导出"))):
+        text = "星图导出已上线。"
+        fake_llm.responses["extract"] = {"facts": [
+            fact(text, type="progress" if not i else "fact", entities=[term])]}
+        result = await process_write(client, turn(text, key=str(i)))
+        assert result == {"outcome": "ambiguous", "changes": []}
+    assert client.factory.vector.get(target).is_latest
+    update = "星图现在是团队观测项目。"
+    fake_llm.responses["extract"] = {"facts": [fact(update, type="fact", entities=[name])]}
+    new, = (await process_write(client, turn(update, key="update")))["changes"]
+    assert new["fact_id"] == target and not client.factory.vector.get(target).is_latest
+
+
+async def test_pending_correction_preserves_other_claim(client, fake_llm):
+    sample = turn("把周五改为周四。传感器已更换。", "更正还在待确认。")
+    sample["messages"][1]["role"] = "assistant"
+    fake_llm.responses["extract"] = {"facts": [
+        fact("把周五改为周四。", type="context"), fact("传感器已更换。"),
+        fact("更正还在待确认。", 2, type="context")]}
+    item, = (await process_write(client, sample))["changes"]
+    assert client.factory.vector.get(item["memory_id"]).content == "传感器已更换。"
+    assert "待确认" in fake_llm.calls[0]["system"]
