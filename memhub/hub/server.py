@@ -27,8 +27,8 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from memhub import __version__
-from memhub.client import MemoryClient
-from memhub.locking import exclusive_file
+from memhub.client import MemoryClient, _format_dialogue, _prepare_write_text
+from memhub.coding.preproc import has_any_tool_message
 from memhub.coding.types import PROCEDURE_KIND
 from memhub.config import Settings
 from memhub.errors import IdempotencyConflictError
@@ -54,11 +54,12 @@ from memhub.hub.config import (
     unpublish_runtime,
 )
 from memhub.hub.queue import HubWriteQueue, evidence_fingerprint
-from memhub.hub.intake import HubContext, HubWriteRequest, is_shared, prepare_write
+from memhub.hub.intake import HubContext, HubWriteRequest, is_shared, locate_unattributed, prepare_write
 from memhub.hub.redact import sanitize_text
 from memhub.hub import visibility
 from memhub.hub.sync import HubSyncer, SyncBackend, project_received
 from memhub.isolation import build_filter
+from memhub.locking import exclusive_file
 from memhub.retrieval.reader import Reader
 from memhub.retrieval.telemetry import (
     RecallBucket,
@@ -230,6 +231,7 @@ def project_sessions_and_view(
         )
         if _is_active_head(n, now)
     ]
+    live_procs = list(visibility.available(vector, live_procs, "auto").values())
     live_procs.sort(
         key=lambda n: (n.memory_at or n.gmt_created or 0, n.node_id), reverse=True
     )
@@ -256,7 +258,7 @@ def project_sessions_and_view(
                 n, workspace, session_ids=session_set, boundaries=boundaries
             )
         ]
-        conventions = _select_project_conventions(conventions)
+        conventions = _select_project_conventions(visibility.available(vector, conventions, "auto").values())
 
     if not conventions and not live_procs:
         return sessions, None
@@ -289,6 +291,11 @@ def _select_project_conventions(nodes: list[MemoryNode]) -> list[MemoryNode]:
     return facts[:fact_take] + profiles[:profile_take]
 
 
+def _source_ids_for_claim(node: MemoryNode) -> set[str]:
+    custom = node.custom or {}
+    return {str(s) for s in [custom.get("source_node_id"), *(custom.get("source_ids") or [])] if s}
+
+
 def retired_claims_by_source(
     nodes: list[MemoryNode], raw_ids: set[str] | None = None
 ) -> dict[str, list[str]]:
@@ -305,11 +312,7 @@ def retired_claims_by_source(
         text = node.content.strip()
         if not text:
             continue
-        refs = {
-            str(s)
-            for s in [custom.get("source_node_id"), *(custom.get("source_ids") or [])]
-            if s
-        }
+        refs = _source_ids_for_claim(node)
         if raw_ids is not None:
             refs &= raw_ids
         for rid in refs:
@@ -322,9 +325,13 @@ class _RetiredClaimsIndex:
 
     def __init__(self) -> None:
         self._lock = Lock()
-        self._snapshot: tuple[int, dict[str, list[str]]] | None = None
+        self._snapshot: tuple[int, set[str]] | None = None
 
-    def get(self, client: MemoryClient, raw_ids: set[str]) -> dict[str, list[str]]:
+    def get(self, client: MemoryClient, raws) -> set[str]:
+        # 新原话按证据区间裁剪，只有没有位置的旧原话才需要整段屏蔽。
+        raw_ids = {n.node_id for n in raws if n.layer == Layer.L0_RAW and not (n.custom or {}).get("source")}
+        if not raw_ids:
+            return set()
         vector = client.factory.vector
         with self._lock:
             generation = vector.generation
@@ -338,11 +345,11 @@ class _RetiredClaimsIndex:
                 )
                 # Version plans set is_latest=False for both replacement and archive.
                 where["is_latest"] = False
-                nodes = vector.get_many(where, limit=None)
+                nodes = vector.get_metadata_nodes(where)
                 record_cache_rebuild(after_write=self._snapshot is not None)
-                self._snapshot = generation, retired_claims_by_source(nodes)
+                self._snapshot = generation, {rid for node in nodes for rid in _source_ids_for_claim(node)}
             _, by_source = self._snapshot
-        return {rid: by_source[rid] for rid in raw_ids if rid in by_source}
+        return raw_ids & by_source
 
 
 def _hub_readable(node: MemoryNode, app_id: str) -> bool:
@@ -533,9 +540,21 @@ def create_hub_app(
             app.state.configure_sync = configure_sync
 
             async def process(payload: dict[str, Any]) -> dict[str, Any]:
-                if payload.get("source") or payload.get("legacy_edit"):
+                if payload.get("mode"):
                     from memhub.writer.shared import process_write
+                    if payload["mode"] == "auto" and not (payload.get("source") or payload.get("raw_ids")):
+                        locate_unattributed(payload)
                     return await process_write(core_client, payload)
+                if payload.get("legacy_raw"):
+                    raw = await asyncio.to_thread(core_client.factory.vector.get, payload["legacy_raw"])
+                    if not visibility.visible(raw, "auto"):
+                        return {"skipped": "archived"}
+                    if not payload.get("messages"):
+                        payload["content"] = "" if payload.get("turns") else raw.content
+                        payload["messages"] = [
+                            {"role": role, "content": raw.content[start:end]}
+                            for role, start, end in payload.get("turns", [])
+                        ] or None
                 kwargs = {
                     "content": payload["content"],
                     "messages": payload["messages"],
@@ -567,7 +586,25 @@ def create_hub_app(
                     )
                 if syncer is not None:
                     syncer.kick()
-                return result.to_dict()
+                response = result.to_dict()
+                if payload["raw_only"] and response.get("memory_id"):
+                    # 旧 SDK 用单个 L0 存格式化对话。保留实际位置，不按正文中可能出现的角色前缀拆句。
+                    refs = {k: v for k, v in payload.items() if k not in ("content", "messages")}
+                    refs["legacy_raw"] = response["memory_id"]
+                    if has_any_tool_message(payload["messages"] or []):
+                        # 工程方法需要原工具轨迹，L0 只保留用户可见对话，无法反推工具参数。
+                        refs.update(content="", messages=payload["messages"])
+                    elif payload["messages"]:
+                        _, turns, _ = _prepare_write_text("", payload["messages"], settings=core_client.settings)
+                        refs["turns"] = []
+                        offset = 0
+                        for turn in turns:
+                            end = offset + len(_format_dialogue([turn]))
+                            start = end - len(turn.content)
+                            refs["turns"].append([turn.role, start, end])
+                            offset = end + 1
+                    response["_payload_refs"] = refs
+                return response
 
             async def digest() -> None:
                 # The queue just drained. The day interval and the pending list
@@ -712,7 +749,7 @@ def create_hub_app(
             client = app.state.client
             node = await asyncio.to_thread(client.factory.vector.get, current["memory_id"])
             if (node and _hub_readable(node, client.settings.default_app_id)
-                    and visibility.visible(node, "auto")):
+                    and await asyncio.to_thread(visibility.available, client.factory.vector, [node], "auto")):
                 result["current"] = {"memory_id": node.node_id, "content": node.content[:240],
                                      "use": visibility.use(node)}
         return job
@@ -759,6 +796,8 @@ def create_hub_app(
         (such as the 8-char ``(来源: L0 37c85fe9)`` tag), plus surrounding turns in
         the same session."""
         needle = source_id.strip()
+        if (start is None) != (end is None):
+            raise HTTPException(422, "source span requires both start and end")
         if not needle:
             raise HTTPException(status_code=400, detail="source_id cannot be empty")
         core_client: MemoryClient = app.state.client
@@ -827,11 +866,11 @@ def create_hub_app(
             # canonical_workspace walks the filesystem; one walk per workspace.
             canon: dict[str, str] = {}
             out = []
-            retired = app.state.retired_claims.get(core_client, {n.node_id for n in selected})
+            retired = app.state.retired_claims.get(core_client, selected)
             for n in selected:
                 is_anchor = n.node_id == anchor.node_id
                 mode = purpose if is_anchor else "auto"
-                if n.node_id in retired and mode != "history" and not (n.custom or {}).get("source"):
+                if n.node_id in retired and mode != "history":
                     continue
                 raw_ws = str((n.custom or {}).get("workspace_id") or "")
                 if raw_ws not in canon:
@@ -957,11 +996,11 @@ def create_hub_app(
             ids = [item.memory_id for item in conversations.normal]
             conv_dicts = []
             if ids:
-                retired = app.state.retired_claims.get(core_client, set(ids))
                 raws = vector.get_by_ids(ids)
+                retired = app.state.retired_claims.get(core_client, raws.values())
                 for item in conversations.normal:
                     n = raws.get(item.memory_id)
-                    if n is None or (n.node_id in retired and not (n.custom or {}).get("source")):
+                    if n is None or n.node_id in retired:
                         continue
                     for row in visibility.fragments(vector, n, "auto"):
                         conv_dicts.append(dict(row, score=item.score))
@@ -1009,13 +1048,11 @@ def create_hub_app(
             None,
         )
         def rows():
-            retired = app.state.retired_claims.get(core_client, {n.node_id for n in nodes if n.layer == Layer.L0_RAW})
+            retired = app.state.retired_claims.get(core_client, nodes)
             result = []
-            for n in nodes:
-                if not visibility.visible(n, "auto"):
-                    continue
+            for n in visibility.available(core_client.factory.vector, nodes, "auto").values():
                 if n.layer == Layer.L0_RAW:
-                    if n.node_id in retired and not (n.custom or {}).get("source"):
+                    if n.node_id in retired:
                         continue
                     fragments = visibility.fragments(core_client.factory.vector, n, "auto")
                     if not fragments:

@@ -239,7 +239,98 @@ class CursorStore:
             "position INTEGER NOT NULL, turns INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
             "PRIMARY KEY (source, path))"
         )
-        self._conn.commit()
+        # 只登记文件边界、当轮定位和已见版本，不缓存原话或工具参数。
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS installation (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS transcripts (
+                source TEXT, path TEXT, generation TEXT, file_id TEXT, boundary INTEGER,
+                anchor TEXT, pending TEXT, uncertain INTEGER, PRIMARY KEY(source, path));
+            CREATE TABLE IF NOT EXISTS prompts (
+                source TEXT, session TEXT, path TEXT, generation TEXT, position INTEGER,
+                digest TEXT, workspace TEXT, locator TEXT UNIQUE, PRIMARY KEY(source,session));
+            CREATE TABLE IF NOT EXISTS seen_versions (
+                source TEXT, session TEXT, version TEXT, usage TEXT,
+                PRIMARY KEY(source,session,version));
+        """)
+        with self._conn:
+            self._conn.execute("INSERT OR IGNORE INTO installation VALUES (1, ?)", (secrets.token_hex(16),))
+        self.installation = self._conn.execute("SELECT name FROM installation").fetchone()[0]
+
+    def transcript(self, source: str, path: Path) -> tuple[str, int, int | None]:
+        """识别文件替换及原地截断。正常追加保留同一代次。"""
+        stat = path.stat()
+        file_id = f"{stat.st_dev}:{stat.st_ino}"
+        key = (source, str(path))
+        row = self._conn.execute(
+            "SELECT generation,file_id,boundary,anchor,uncertain,pending FROM transcripts WHERE source=? AND path=?", key
+        ).fetchone()
+        if row and row[1] == file_id and stat.st_size >= row[2] and self._anchor(path, row[2]) == row[3]:
+            return row[0], row[4], row[2] if row[5] else None
+        if row and row[5]:
+            raise RuntimeError("在途消息原文件已变更，无法安全补交")
+        generation = secrets.token_hex(12)
+        uncertain = stat.st_size if row else 0
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?,NULL,?)",
+                (*key, generation, file_id, stat.st_size, self._anchor(path, stat.st_size), uncertain),
+            )
+            if row:
+                self._conn.execute("DELETE FROM prompts WHERE source=? AND path=?", key)
+                # 新文件可能含旧记录的副本，无稳定消息号的存量段不重新灌入。
+                self._conn.execute("UPDATE cursors SET position=0 WHERE source=? AND path=?", key)
+        return generation, uncertain, None
+
+    @staticmethod
+    def _anchor(path: Path, position: int) -> str:
+        with path.open("rb") as stream:
+            stream.seek(max(0, position - 256))
+            return hashlib.sha256(stream.read(min(256, position))).hexdigest()
+
+    def pending(self, source: str, path: str, signature: str, end: int) -> bool:
+        """先登记在途请求的实例及载荷摘要，断线后只许按原身份重建。"""
+        with self._conn:
+            changed = self._conn.execute(
+                "UPDATE transcripts SET pending=?,boundary=?,anchor=? "
+                "WHERE source=? AND path=? AND pending IS NULL",
+                (signature, end, self._anchor(Path(path), end), source, path),
+            )
+            if changed.rowcount:
+                return False
+            row = self._conn.execute(
+                "SELECT pending FROM transcripts WHERE source=? AND path=?", (source, path)
+            ).fetchone()
+            if row[0] != signature:
+                raise RuntimeError("在途轮次的原实例、分区或内容已改变，未补交")
+            return True
+
+    def register(self, source: str, session: str, path: Path, generation: str, position: int,
+                 digest: str, workspace: str) -> str:
+        locator = secrets.token_urlsafe(24)
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO prompts VALUES (?,?,?,?,?,?,?,?)",
+                (source, session, str(path), generation, position, digest, workspace, locator),
+            )
+        return locator
+
+    def prompt(self, locator: str) -> tuple | None:
+        return self._conn.execute(
+            "SELECT source,session,path,generation,position,digest,workspace FROM prompts WHERE locator=?",
+            (locator,),
+        ).fetchone()
+
+    def observe(self, locator: str, rows: list[dict]) -> None:
+        with self._conn:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO seen_versions SELECT source,session,?,? FROM prompts WHERE locator=?",
+                [(row["id"], row.get("use", "normal"), locator) for row in rows if row.get("id")],
+            )
+
+    def seen(self, source: str, session: str) -> dict[str, str]:
+        return dict(self._conn.execute(
+            "SELECT version,usage FROM seen_versions WHERE source=? AND session=?", (source, session)
+        ))
 
     def __enter__(self) -> CursorStore:
         return self
@@ -265,6 +356,15 @@ class CursorStore:
                 "updated_at=excluded.updated_at",
                 (source, path, position, turns, int(time.time())),
             )
+
+            if source in ("claude-code", "codex"):
+                self._conn.execute(
+                    "UPDATE transcripts SET boundary=?,anchor=?,pending=NULL WHERE source=? AND path=?",
+                    (position, self._anchor(Path(path), position), source, path),
+                )
+                self._conn.execute(
+                    "DELETE FROM prompts WHERE source=? AND path=? AND position<?", (source, path, position)
+                )
 
     def all(self) -> list[Cursor]:
         rows = self._conn.execute(

@@ -10,8 +10,13 @@ description: 用户的全局个人记忆（memhub MemHub，跨 Agentica / Claude
 本机所有工具共用一个 Hub Core，当前宿主是 `{host}`。工具已绑定个人记忆，
 不需要也不能传 `user_id` / `app_id` / `agent_id`。
 
-每轮提问时，相关记忆通常已经以 `<relevant-memories>` 注入上下文。它是检索时生成的摘要和
-原始对话片段，不是可编辑的记忆条目。先用注入内容，不够再查。普通对话结束后 Hook 会自动采集。
+当前问题需要过往材料时按需查询，通常一次，有新线索再补查。本人要求本轮别查时，
+不要读取记忆，也不委派他人代查。已知目标的明确写入可独立执行。宿主在轮末自动采集公开对话。
+
+若宿主给出本轮定位号，调用查询及写入工具时传 `locator`，勿引用旧轮或其他会话的定位号。
+明确保存用本人原句，维护用 `quote` 指明本轮原指令及所见完整版本号；歧义先问清。
+引用已见资料时可在实际展示处写 `[memory:完整版本号]`，勿编造标号。
+没有可核验定位的普通提交只按材料处理，跨端同源去重无保证。不要把受拒的操作转到 CLI 绕过限制。
 
 ## 优先：宿主内置的 MCP 工具
 
@@ -23,9 +28,9 @@ description: 用户的全局个人记忆（memhub MemHub，跨 Agentica / Claude
 | 查偏好、画像、事实、历史结论 | `memory_search(query="...")` | 语义检索当前记忆，返回带 `id` 和 `source_id` 的列表 |
 | 按 L0 来源 ID 展开完整原话（渐进式披露） | `conversation_search(source_id="37c85fe9", context_turns=1)` | 看到 `<relevant-memories>` 里的 `(来源: L0 37c85fe9)` 或 `source_id` 想核对完整原话及前后轮次时按需调用 |
 | 查「我之前说过 / 问过什么」的原话 | `conversation_search(query="...")` | 返回历史对话原文；`session_id` 形如 `codex:<id>`，冒号前是来源工具 |
-| 记住 / 别忘了 / 以后都按这个 | `memory_add(content="...")` | `content` 写成一条完整、可独立理解的第三人称陈述句 |
-| 改掉 / 撤销 / 更新某条约定 | `memory_list(query="...")` 取 `id` → `memory_update(memory_id=id, content="...")` | 找不到匹配项就直接 `memory_add` 写新约定 |
-| 忘掉 / 删掉某条记忆 | `memory_list(query="...")` 取 `id` → `memory_delete(memory_id=id)` | 只在用户明确要删除时用 |
+| 记住 / 别忘了 / 以后都按这个 | `memory_add(content="...")` | `content` 逐字使用本人本轮原句，不改写 |
+| 改掉 / 撤销 / 更新某条约定 | `memory_list(query="...")` 取 `id` → `memory_update(memory_id=id, content="...")` | 已有明确所见版直接使用，勿额外检索；用途动作可选 quiet、resume、outdated |
+| 忘掉 / 删掉某条记忆 | `memory_list(query="...")` 取 `id` → `memory_delete(memory_id=id)` | 明确归档，历史仍在 |
 | 排查 memhub 自身故障 | `memory_status()` | 查看 Core、记忆数量和写队列状态 |
 
 返回内容都有上限，不会整段塞进上下文：`memory_search` 每条截到 600 字，`memory_list` 每条只给 200 字预览，
@@ -33,9 +38,8 @@ description: 用户的全局个人记忆（memhub MemHub，跨 Agentica / Claude
 `…[已截断，原文共 N 字]`。要看某条的全文，用 `memory_get(id)` 或 `conversation_search(source_id=...)` 单独展开，
 不要调大 `limit` 去凑。
 
-`memory_add` 返回 `ok: true` 就是成功终态；`status` 可能是 `pending`，后台会自动抽取。
-找不到旧条目是正常结果：注入内容可能来自原始对话摘要，库里未必有对应的可编辑记录，
-这时直接 `memory_add` 写一条新约定即可。
+仅 `done` 且 `saved` 确认已保存。遇 `pending`、`running` 或断线，按原号调用
+`memory_status(request_id=...)`。冲突、无法定位或没有确认时如实说明，不换号重写。
 
 ## 备选：CLI（MCP 工具不可用或未激活时）
 

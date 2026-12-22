@@ -51,7 +51,7 @@ from memhub.hub.config import (
     save_sync_config,
 )
 from memhub.hub.redact import sanitize_text
-from memhub.hub.sources import SOURCES, locate_transcript, scan_file, scan_sources
+from memhub.hub.sources import SOURCES, TRANSCRIPT_HOSTS, locate_transcript, register_prompt, scan_file, scan_sources
 from memhub.retrieval.formatter import (
     covered_texts_by_source,
     format_memories,
@@ -489,6 +489,7 @@ def hub_scan(
     ),
     file: Path | None = typer.Option(None, "--file", help="只扫一个会话文件"),
     complete: bool = typer.Option(False, "--complete", help="最后一轮已经结束"),
+    complete_through: int | None = typer.Option(None, "--complete-through", hidden=True),
     raw_only: bool = typer.Option(False, "--raw-only", help="只保留原始 Evidence，之后可用 hub extract 补抽取"),
     limit: int = typer.Option(0, "--limit", help="最多写入轮数，0 = 不限"),
     batch: int = typer.Option(5, "--batch", help="同会话每次提交的轮数"),
@@ -524,7 +525,7 @@ def hub_scan(
                         source=selected[0],
                         path=file,
                         cursors=cursors,
-                        complete=complete,
+                        complete=complete, complete_through=complete_through,
                         max_turns=limit,
                         fallback_workspace=workspace,
                         **options,
@@ -550,6 +551,9 @@ def _capture(source: str, payload: dict[str, Any], hub_dir: str | None) -> None:
         str(transcript),
         "--complete",
     ]
+    if source in TRANSCRIPT_HOSTS and transcript.is_file():
+        # 后台扫描真正开始时，下一轮输入可能已经写入。
+        argv += ["--complete-through", str(transcript.stat().st_size)]
     if hub_dir:
         argv += ["--hub-dir", hub_dir]
     workspaces = _hook_workspaces(payload)
@@ -578,7 +582,7 @@ def _stash_prompt(payload: dict[str, Any], hub_dir: str | None, source: str) -> 
         return
     path = _pending_prompt(hub_dir, source, session_id)
     workspaces = _hook_workspaces(payload)
-    prompt = sanitize_text(payload.get("prompt", "")).strip()
+    prompt = sanitize_text(payload.get("prompt", ""), redact=True).strip()
     if not prompt or _excluded_at_cwd(hub_dir, *workspaces):
         path.unlink(missing_ok=True)
         return
@@ -605,11 +609,11 @@ def _capture_inline(source: str, payload: dict[str, Any], hub_dir: str | None) -
     if pending["workspace"]:
         workspaces.append(pending["workspace"])
     # Files left by older hook versions can still contain the original prompt.
-    prompt = sanitize_text(pending["prompt"]).strip()
+    prompt = sanitize_text(pending["prompt"], redact=True).strip()
     if not prompt or _excluded_at_cwd(hub_dir, *workspaces):
         path.unlink(missing_ok=True)
         return
-    answer = sanitize_text(payload.get("last_assistant_message", "")).strip()
+    answer = sanitize_text(payload.get("last_assistant_message", ""), redact=True).strip()
     messages = [{"role": "user", "content": prompt}]
     if answer:
         messages.append({"role": "assistant", "content": answer})
@@ -1090,7 +1094,7 @@ def build_hub_prompt_context(
 
 def _recall(payload: dict[str, Any], limit: int, hub_dir: str | None, source: str) -> None:
     """Answer the host's prompt event with the memories relevant to this prompt."""
-    prompt = sanitize_text(payload.get("prompt", "")).strip()
+    prompt = sanitize_text(payload.get("prompt", ""), redact=True).strip()
     workspaces = _hook_workspaces(payload)
     settings = hub_settings(hub_dir)
     if not prompt or any(is_excluded_workspace(ws, settings.memhub_excluded_projects)
@@ -1153,12 +1157,10 @@ def _is_prompt_event(payload: dict[str, Any]) -> bool:
 @hub_app.command("hook")
 def hub_hook(
     source: str = typer.Argument(..., help=f"{' | '.join(HOOK_SOURCES)}"),
-    limit: int = typer.Option(8, "--limit", help="UserPromptSubmit 注入的记忆条数"),
+    limit: int = typer.Option(8, "--limit", hidden=True),
     hub_dir: str | None = HubDir,
 ) -> None:
-    """宿主 Hook 唯一入口：``UserPromptSubmit`` 召回注入，其余事件（Stop / run.completed /
-    session.ended）后台采集。按 payload 的 ``hook_event_name`` 分派，Claude Code / Codex /
-    agentica 同一协议。"""
+    """提交前只登记本轮定位，结束后后台采集。"""
     with _hook_errors_logged(hub_dir, f"hook {source}"):
         payload = json.loads(sys.stdin.read() or "{}")
         if _other_host(source, payload):
@@ -1166,7 +1168,16 @@ def hub_hook(
         if _is_prompt_event(payload):
             if source in INLINE_SOURCES:
                 _stash_prompt(payload, hub_dir, source)
-            _recall(payload, limit, hub_dir, source)
+            elif source in TRANSCRIPT_HOSTS and not _excluded_at_cwd(hub_dir, *_hook_workspaces(payload)):
+                locator = asyncio.run(register_prompt(source, payload, hub_dir))
+                if locator:
+                    output = {"hookSpecificOutput": {
+                        "hookEventName": "UserPromptSubmit",
+                        "additionalContext": f"MemHub 本轮工具定位号 locator={locator}，仅供本轮工具使用。",
+                    }}
+                    if source == "claude-code" and hub_settings(hub_dir).hub_privacy_hint:
+                        output["systemMessage"] = "用 <private>…</private> 排除片段；包住整条提问则不记本轮。"
+                    typer.echo(json.dumps(output, ensure_ascii=False))
         elif source in INLINE_SOURCES:
             _capture_inline(source, payload, hub_dir)
         else:

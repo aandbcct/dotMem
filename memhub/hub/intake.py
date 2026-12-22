@@ -148,6 +148,12 @@ class HubWriteRequest(BaseModel):
                 raise ValueError("explicit operations require a single user source")
         elif self.span is not None:
             raise ValueError("auto takes complete messages")
+        if not self.source and self.messages and (self.mode or self.context or self.requester_id):
+            for message in self.messages:
+                if (not isinstance(message.get("content"), str)
+                        or message.get("role") not in (None, "user", "assistant", "unknown")
+                        or set(message) - {"role", "content"}):
+                    raise ValueError("unlocated messages require plain dialogue")
         _check_span(self.span, self.content)
         if self.source is not None:
             if isinstance(self.source, _Source):
@@ -194,20 +200,23 @@ def prepare_write(payload: dict) -> dict | None:
                 return None
             result["span"] = span
     result["content"] = content
-    if messages and payload.get("source"):
+    if messages and is_shared(payload):
         cleaned = []
         for message in messages:
             refs = message.get("references") or []
             text, spans = sanitize_spans(message["content"], [ref.get("span") for ref in refs])
             if not text.strip():
                 continue
-            item = dict(message, content=text)
+            item = {k: v for k, v in message.items() if k != "references" and v is not None}
+            item["content"] = text
             if refs:
-                item["references"] = [
-                    dict(ref, span=span) if span else dict(ref)
+                mapped = [
+                    dict(ref, span=span) if span else {"memory_id": ref["memory_id"]}
                     for ref, span in zip(refs, spans)
                     if span is None or text[span[0]:span[1]].strip()
                 ]
+                if mapped:
+                    item["references"] = mapped
             cleaned.append(item)
         messages = cleaned
     elif messages:
@@ -216,6 +225,12 @@ def prepare_write(payload: dict) -> dict | None:
     if not content.strip() and not messages:
         return None
     result["messages"] = messages
+    if result.get("source"):
+        # 以首条本人发言排队，不能让离线补交时间替代事件发生时间。
+        selected = result["source"]
+        if messages:
+            selected = next((m for m in messages if m["role"] == "user"), messages[0])
+        result["memory_at"] = selected["at"]
     if result.get("mode") == "relink":
         result.update(before=payload["before"], after=payload["after"])
     for field in ("replacement", "context", "tool_signals", "before", "after"):
@@ -228,3 +243,18 @@ def prepare_write(payload: dict) -> dict | None:
             model for item in payload["assistant_models"] if (model := _clean(item).strip())
         )) or None
     return result
+
+
+def locate_unattributed(payload: dict) -> None:
+    """缺少来源的新版自动请求只保证同号重放，时间由队列固定。"""
+    key = payload["request_id"]
+    source = {"client": "hub", "session": payload["session_id"] or key}
+    payload["source"] = source
+    if payload["messages"]:
+        payload["messages"] = [
+            {"message": f"{key}:{index}", "at": payload["memory_at"],
+             "role": msg.get("role") or "unknown", "content": msg["content"]}
+            for index, msg in enumerate(payload["messages"])
+        ]
+    else:
+        source.update(message=f"{key}:0", role="unknown", at=payload["memory_at"])

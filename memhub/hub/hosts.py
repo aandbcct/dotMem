@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 @author:XuMing(xuming624@qq.com)
-@description: Wire MemHub into each CLI host: the memhub MCP server, a recall
-skill, and (where the host has hooks) transcript capture / prompt-time recall.
+@description: 为各宿主安装 MCP、按需检索说明和对话采集钩子。
 
 Every host file is edited in place, keeping all other entries; the first edit
 leaves ``<file>.memhub-hub.bak``. YAML hosts are rewritten round-trip, so the
@@ -562,7 +561,7 @@ class AgenticaHooks:
 
 class ClaudeStyleHooks:
     """Claude Code ``settings.json`` / Codex ``hooks.json`` / Qoder ``settings.json``:
-    recall on prompt, capture on Stop."""
+    录入前仅登记定位号，Stop 后采集。"""
 
     @staticmethod
     def _ours(entry: dict) -> bool:

@@ -103,13 +103,14 @@ class Extractor:
         current_time: str,
         current_messages: list[ChatMessage] | None = None,
         feedback: str = "",
+        shared_mode: str = "",
     ) -> dict:
         """Extract System1 memories with a stable contract and separate user input.
 
         ``feedback`` is the decision provider's rejection of a previous extraction of
         the same source; it is appended verbatim so the regeneration can address it.
         """
-        llm_content = self._prepare_content(
+        llm_content = content if shared_mode else self._prepare_content(
             _message_native_content(current_messages, None)
             if current_messages is not None
             else content
@@ -153,10 +154,7 @@ class Extractor:
             "would make a recommendation, estimate, or unverified claim sound like an established fact. "
             "Record what the user states or does; do not generalize it into a broader preference or trait. "
             "When the user asks the assistant to forget, stop using or not remember something about them, that is a "
-            "withdrawal, not a new fact: do NOT extract the withdrawn detail (from this request or from earlier "
-            "messages of the same conversation) as a user fact, preference or profile item, and add ONE fact "
-            "stating only that the user withdrew it and the assistant must not use it, e.g. 'The user withdrew "
-            "consent for the assistant to remember or use that the user plays chess; do not personalize with it.' "
+            "withdrawal, not a new fact. Never extract maintenance instructions or their confirmations. "
             "Never turn assistant advice into a user possession or preference. "
             "When a plan uses an already-owned item ('my device'), retain that possession separately; ownership is not a future plan. "
             "Set speaker to the actual source; never present assistant-provided information as user-confirmed. "
@@ -196,6 +194,31 @@ class Extractor:
             '→ {"content":"The team handbook is titled 《團隊手冊》.","speaker":"user"}. '
             "Check that generated prose follows the current user's language. Use Simplified Chinese only for Chinese prose."
         )
+        if shared_mode:
+            system += (
+                "\nFor EVERY candidate include message (1-based integer in the preceding header), "
+                "quote (exact contiguous source text, including punctuation), subject, "
+                "type (fact, progress, evaluation, decision or promise), and mood "
+                "(reported, possible, proposed, committed, observed or inferred). "
+                "For repeated quotes add exact adjacent before/after to disambiguate. "
+                "Headers, context, known claims and references are NOT evidence. "
+                "For an already recorded same-message claim give its known memory_id, not a new assertion. "
+                "Separate independent claims even in the same sentence. Ignore corrections to stored memory, "
+                "requests to change usage, confirmations, and assistant restatements. "
+                "Do not treat a suggestion, guess or secondhand report as an observed outcome."
+            )
+            if shared_mode == "auto":
+                system += (
+                    " Mark memory commands, refusals, pending actions, claims inside an explicit save "
+                    "request without a matching known result, and confirmations as type=context or omit. "
+                    "Never infer authorization or successful execution from assistant text. "
+                    "Keep other independent statements in that message. "
+                )
+            if shared_mode == "remember":
+                system += (
+                    " The user explicitly chose this text to save. Extract every stated claim regardless "
+                    "of durability or usefulness. Never execute edits to earlier memories."
+                )
         if feedback:
             system += f"\nA previous extraction of this source was rejected: {feedback}"
         user = f"Current time: {current_time or '(unknown)'}\n\nConversation:\n{llm_content}"

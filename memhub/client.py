@@ -287,25 +287,7 @@ class MemoryClient:
         start = time.perf_counter()
         resolved_app_id = self._resolve_app_id(app_id)
 
-        trajectory: list[dict] | None = None
-        raw_turns: list[dict] | None = None
-        if messages:
-            raw_turns = [
-                dict(m) if isinstance(m, dict) else {"role": m.role, "content": m.content}
-                for m in messages
-            ]
-            raw_turns = [m for m in raw_turns if m.get("role") != "system"]
-        if raw_turns and self.procedures is not None and has_any_tool_message(raw_turns):
-            # Only text is scrubbed; structured parts stay intact.
-            for turn in raw_turns:
-                if isinstance(turn.get("content"), str):
-                    turn["content"] = strip_memory_injection(turn["content"])
-            trajectory = raw_turns
-            # A coding session is remembered by its dialogue: what the user
-            # asked and the answers they read. That is what L0_RAW keeps and
-            # what both extractors see; the tool trajectory contributes touched
-            # files and compact objective execution signals.
-            messages = coding_dialogue(raw_turns)
+        messages, raw_turns, trajectory = self._write_messages(messages)
         signals = extract_tool_signals(raw_turns, extra=tool_signals) or None
 
         normalized: list[ChatMessage] | None = None
@@ -391,6 +373,25 @@ class MemoryClient:
             procedure_ids=list(procedure.node_ids) if procedure is not None else [],
         )
 
+    def _write_messages(self, messages):
+        """原话暂存和后续提炼必须使用相同的对话视图与工具信号。"""
+        trajectory: list[dict] | None = None
+        raw_turns: list[dict] | None = None
+        if messages:
+            raw_turns = [
+                dict(m) if isinstance(m, dict) else {"role": m.role, "content": m.content}
+                for m in messages
+            ]
+            raw_turns = [m for m in raw_turns if m.get("role") != "system"]
+        if raw_turns and self.procedures is not None and has_any_tool_message(raw_turns):
+            # 只清理文本，保留结构化工具参数。
+            for turn in raw_turns:
+                if isinstance(turn.get("content"), str):
+                    turn["content"] = strip_memory_injection(turn["content"])
+            trajectory = raw_turns
+            messages = coding_dialogue(raw_turns)
+        return messages, raw_turns, trajectory
+
     async def add_raw(
         self,
         *,
@@ -414,14 +415,7 @@ class MemoryClient:
         request_id = request_id or str(uuid.uuid4())
         start = time.perf_counter()
         resolved_app_id = self._resolve_app_id(app_id)
-        raw_turns = (
-            [
-                dict(m) if isinstance(m, dict) else {"role": m.role, "content": m.content}
-                for m in messages
-            ]
-            if messages
-            else None
-        )
+        messages, raw_turns, _ = self._write_messages(messages)
         signals = extract_tool_signals(raw_turns, extra=tool_signals) or None
         text, _normalized, _turns = _prepare_write_text(
             content,

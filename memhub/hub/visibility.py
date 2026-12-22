@@ -27,6 +27,33 @@ def visible(node: MemoryNode, purpose: Purpose) -> bool:
     )
 
 
+def available(vector, nodes, purpose):
+    """按层批取固定依据。缺失、被替换或停用时，引用它的派生项一并撤下。"""
+    roots = {n.node_id: n for n in nodes if visible(n, purpose)}
+    if purpose == "history" or not any((n.custom or {}).get("depends_on") for n in roots.values()):
+        return roots
+    pool = roots.copy()
+    pending = roots.values()
+    checked = set(roots)
+    while pending:
+        ids = {mid for n in pending for mid in (n.custom or {}).get("depends_on", [])} - checked
+        if not ids:
+            break
+        checked.update(ids)
+        batch = vector.get_by_ids(list(ids))
+        pending = [n for n in batch.values() if visible(n, "auto")]
+        pool.update((n.node_id, n) for n in pending)
+    while True:
+        # 点名只扩大所选目标的可见性，不能连带解锁另一条停用依据。
+        blocked = [mid for mid, n in pool.items()
+                   if any(dep not in pool or use(pool[dep]) != "normal"
+                          for dep in (n.custom or {}).get("depends_on", []))]
+        if not blocked:
+            return {mid: n for mid, n in roots.items() if mid in pool}
+        for mid in blocked:
+            del pool[mid]
+
+
 def fact_id(node):
     return (node.custom or {}).get("fact_id", node.node_id)
 
@@ -77,7 +104,7 @@ def items(vector, nodes, purpose):
 
 def detail(vector, node, view, purpose, limit, cursor):
     if view == "exact":
-        if not visible(node, purpose):
+        if not available(vector, [node], purpose):
             raise HTTPException(404, "memory not found")
         return items(vector, [node], purpose)[0]
     if view == "history" and purpose != "history":
@@ -88,7 +115,7 @@ def detail(vector, node, view, purpose, limit, cursor):
                 and (n.app_id, n.user_id, n.agent_id) == (node.app_id, node.user_id, node.agent_id)]
     if view == "current":
         heads = [n for n in versions if visible(n, "explicit")]
-        shown = [n for n in heads if visible(n, purpose)]
+        shown = list(available(vector, heads, purpose).values())
         if not shown:
             if heads:
                 raise HTTPException(404, "memory not found")
@@ -116,17 +143,25 @@ def fragments(vector, node, purpose, start=None, end=None):
     if not 0 <= left < right <= len(node.content):
         raise HTTPException(422, "invalid source span")
     custom = node.custom or {}
-    if custom.get("maintenance") and purpose == "auto":
-        return []
     source = custom.get("source", {})
     blocked = []
+    if custom.get("maintenance") and purpose == "auto":
+        blocked.extend(custom.get("instructions", [[0, len(node.content)]]))
     if purpose != "history":
         claims = vector.source_claims(node.node_id)
-        targets = vector.get_by_ids([claim["memory_id"] for claim in claims])
+        refs = source.get("references") or []
+        ids = [claim["memory_id"] for claim in [*claims, *refs]]
+        targets = vector.get_by_ids(ids) if ids else {}
+        allowed = available(vector, targets.values(), "auto")
+        # 只有本人选中的区间可以放宽，不能靠点开同一条原话解锁邻项。
+        selected = available(vector, targets.values(), purpose) if purpose == "explicit" and start is not None else {}
         for claim in claims:
-            target = targets.get(claim["memory_id"])
-            if target is None or not visible(target, purpose):
+            mid = claim["memory_id"]
+            if mid not in allowed and not (mid in selected and claim["span"] == [left, right]):
                 blocked.append(claim["span"])
+        for ref in refs:
+            if ref["memory_id"] not in allowed:
+                blocked.append(ref.get("span") or [0, len(node.content)])
     rows = []
     for begin, stop in sorted(blocked) + [(right, right)]:
         if left < min(begin, right):
@@ -142,7 +177,7 @@ def fragments(vector, node, purpose, start=None, end=None):
 def recall_groups(vector, groups):
     """按同批实际命中项取元数据，保留混排分数与方法字段。"""
     nodes = vector.get_by_ids([row["memory_id"] for group in groups.values() for row in group])
-    shown = {mid: n for mid, n in nodes.items() if visible(n, "auto")}
+    shown = available(vector, nodes.values(), "auto")
     rows = {item["memory_id"]: item for item in items(vector, list(shown.values()), "auto")}
     for key, group in groups.items():
         groups[key] = [dict(rows[r["memory_id"]], score=r["score"]) for r in group if r["memory_id"] in rows]

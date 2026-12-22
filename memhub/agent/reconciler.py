@@ -339,6 +339,9 @@ class Reconciler:
             "valid_until": node.valid_until,
             "update_type": (node.custom or {}).get("update_type"),
             "owner": node.owner,
+            "subject": (node.custom or {}).get("subject"),
+            "mood": (node.custom or {}).get("mood"),
+            "objects": (node.custom or {}).get("objects"),
             "conflicts_with": (node.custom or {}).get("conflicts_with", []),
         }
         return {key: value for key, value in material.items() if value not in (None, "", [])}
@@ -422,7 +425,7 @@ class Reconciler:
             len(json.dumps({"current_time": current_time, "proposals": meta}, ensure_ascii=False))
             + _QUESTION_OVERHEAD
         )
-        if base_chars > self.max_state_chars:
+        if base_chars > self.max_state_chars and not any("same_source" in m for m in meta):
             raise DecisionContextError(
                 "source and proposals exceed the Jev context budget; split the source"
             )
@@ -440,6 +443,15 @@ class Reconciler:
         near = await self._neighbours(
             where=where, meta=meta, excluded=set(exclude_ids or []), embeddings=embeddings
         )
+        # 已知出处是核对依据，即使后来被更正或没有进入近邻也必须可选。
+        pinned = {nid for m in meta for nid in m.get("same_source", [])}
+        if pinned:
+            fixed = self.vector.get_by_ids(list(pinned))
+            for item in meta:
+                ids = item.get("same_source", [])
+                near[item["id"]] = [fixed[nid] for nid in ids] + [
+                    n for n in near[item["id"]] if n.node_id not in ids
+                ]
         by_id: dict[str, MemoryNode] = {n.node_id: n for ns in near.values() for n in ns}
 
         # Earlier proposals of the same write are relation targets only when similar.
@@ -493,15 +505,26 @@ class Reconciler:
                 "proposals": [p for p in meta if p["id"] in refs or p in proposals],
                 "current": [contexts[nid] for nid in contexts if nid in head_ids],
             }
+            if any("same_source" in m for m in proposals):
+                if len(json.dumps(state, ensure_ascii=False)) + _QUESTION_OVERHEAD > self.max_state_chars:
+                    if len(chunk) > 1:
+                        half = len(chunk) // 2
+                        await decide(chunk[:half])
+                        await decide(chunk[half:])
+                        return
             # Keep the state inside the Jev budget by dropping the least similar heads.
             while (
                 state["current"]
                 and len(json.dumps(state, ensure_ascii=False)) + _QUESTION_OVERHEAD
                 > self.max_state_chars
             ):
+                if state["current"][-1]["id"] in pinned:
+                    raise DecisionContextError("same-source evidence exceeds decision budget")
                 dropped = state["current"].pop()["id"]
                 for item in proposals:
                     options[item["id"]].pop(dropped, None)
+            if len(json.dumps(state, ensure_ascii=False)) + _QUESTION_OVERHEAD > self.max_state_chars:
+                raise DecisionContextError("single proposal exceeds decision budget")
             questions = {
                 f"{item['id']}:target": {
                     "type": "choice",
@@ -521,9 +544,11 @@ class Reconciler:
                     raise DecisionContextError("unknown target returned by decision provider")
                 targets_by_pid[item["id"]] = [] if choice == "NONE" else [str(choice)]
 
-            def older(targets: list[str]) -> bool:
-                return memory_at is not None and any(
-                    by_id[t].memory_at is not None and by_id[t].memory_at > memory_at
+            def older(item: dict) -> bool:
+                targets = targets_by_pid[item["id"]]
+                at = item.get("memory_at", memory_at)
+                return at is not None and any(
+                    by_id[t].memory_at is not None and by_id[t].memory_at > at
                     for t in targets
                     if t in by_id
                 )
@@ -532,11 +557,11 @@ class Reconciler:
                 f"{item['id']}:action": _action_question(
                     item["id"],
                     has_targets=True,
-                    allow_delete=not any(
+                    allow_delete="same_source" not in item and not any(
                         t in proposal_ids for t in targets_by_pid[item["id"]]
                     ),
                     allow_skip=True,
-                    older_than_target=older(targets_by_pid[item["id"]]),
+                    older_than_target=older(item),
                 )
                 for item in proposals
                 if targets_by_pid[item["id"]]

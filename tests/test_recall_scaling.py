@@ -207,15 +207,16 @@ async def test_raw_recall_reuses_retired_claims_until_a_write(
     )
     vector.upsert([raw, old, live, other_agent])
     claims_reads = []
-    get_many = vector.get_many
+    get_metadata_nodes = vector.get_metadata_nodes
 
-    def observe_claim_reads(where: dict, limit: int | None = 1000) -> list[MemoryNode]:
-        nodes = get_many(where, limit)
+    def observe_claim_reads(where: dict) -> list[MemoryNode]:
+        nodes = get_metadata_nodes(where)
         if where.get("layer") == {"$in": [Layer.L1_FACT.value, Layer.L2_PROFILE.value]}:
+            assert all(not n.content for n in nodes)
             claims_reads.append({n.node_id for n in nodes})
         return nodes
 
-    monkeypatch.setattr(vector, "get_many", observe_claim_reads)
+    monkeypatch.setattr(vector, "get_metadata_nodes", observe_claim_reads)
     app = create_hub_app(api_key="secret", hub_dir=tmp_path / "hub", client=core)
     async with app.router.lifespan_context(app), HubClient(
         base_url="http://hub", api_key="secret", transport=httpx.ASGITransport(app=app)

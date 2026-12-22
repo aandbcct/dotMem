@@ -11,6 +11,7 @@ from typing import Any
 
 from memhub.agent.extractor import Extractor
 from memhub.agent.reconciler import ReconcileOp, Reconciler, build_apply_custom
+from memhub.agent.turn import SourceTurn
 from memhub.errors import (
     DecisionContextError,
     DecisionPlanError,
@@ -302,6 +303,7 @@ class MemAgent:
         messages: list[ChatMessage] | None = None,
         request_id: str = "",
         source_node_ids: list[str] | None = None,
+        turn: SourceTurn | None = None,
     ) -> tuple[list[str], CommitResult, bool]:
         """Extract, decide and commit.
 
@@ -310,7 +312,7 @@ class MemAgent:
         the write path doubles latency for a rare case, and there is no review queue to
         come back to it later.
         """
-        if request_id:
+        if request_id and not turn:
             recovered = self.recover(raw_node, request_id)
             if recovered is not None:
                 return recovered
@@ -319,18 +321,24 @@ class MemAgent:
             tz=timezone.utc,
         ).isoformat()
         source_ids = source_node_ids or [raw_node.node_id]
-        extracted = await self.extractor.extract_system1(
-            content=content,
-            current_time=current_time,
-            current_messages=messages,
-        )
+        if turn:
+            extracted = await turn.extract(self.extractor, current_time)
+        else:
+            extracted = await self.extractor.extract_system1(
+                content=content,
+                current_time=current_time,
+                current_messages=messages,
+            )
         self.factory.cache.log_pipeline(
             request_id=request_id,
             stage="EXTRACT",
             payload={"candidates": extracted},
         )
         memories, meta = self._collect_new_memories(extracted, source_ids)
-        if not memories:
+        if turn:
+            meta = turn.locate(meta)
+            memories = [item["content"] for item in meta]
+        elif not memories:
             # Nothing explicit to store: the raw evidence stays searchable. No model
             # call is spent asking whether the extractor missed something.
             commit = CommitResult(
@@ -352,6 +360,7 @@ class MemAgent:
             raw_node=raw_node,
             request_id=request_id,
             current_time=current_time,
+            turn=turn,
         )
 
     async def _decide_and_commit(
@@ -362,6 +371,7 @@ class MemAgent:
         raw_node: MemoryNode,
         request_id: str,
         current_time: str,
+        turn: SourceTurn | None = None,
     ) -> tuple[list[str], CommitResult, bool]:
         """One decision pass, one commit.
 
@@ -371,7 +381,7 @@ class MemAgent:
         decision pass; an externally changed linked head raises StaleDecisionError.
         """
         scope = (raw_node.app_id, raw_node.user_id, raw_node.agent_id)
-        request_key = self.request_key(raw_node, request_id)
+        request_key = turn.key if turn else self.request_key(raw_node, request_id)
         # Extraction (the slow LLM part) overlaps freely; only decide+commit is
         # serialized per scope so a concurrent write always sees the previous one's
         # heads. That removes stale plans instead of retrying them.
@@ -384,6 +394,7 @@ class MemAgent:
                 current_time=current_time,
                 scope=scope,
                 request_key=request_key,
+                turn=turn,
             )
 
     async def _decide_locked(
@@ -396,6 +407,7 @@ class MemAgent:
         current_time: str,
         scope: tuple[str, str, str],
         request_key: str,
+        turn: SourceTurn | None = None,
     ) -> tuple[list[str], CommitResult, bool]:
         ops = await self.reconciler.reconcile(
             new_memories=memories,
@@ -408,6 +420,9 @@ class MemAgent:
             memory_at=raw_node.memory_at,
         )
 
+        if turn:
+            turn.protect(ops, meta)
+
         async def commit(plan: list[ReconcileOp]):
             nodes, expected, archives = await self._prepare_nodes(plan, raw_node, request_id)
             ok = await asyncio.to_thread(
@@ -418,12 +433,15 @@ class MemAgent:
                 scope=scope,
                 request_key=request_key,
                 decisions=[d.to_dict() for d in self.decisions(plan, nodes)],
+                **({"shared": turn.finish(plan, meta, nodes)} if turn else {}),
             )
             return ok, nodes, archives
 
         try:
             ok, nodes, archives = await commit(ops)
         except DecisionPlanError as exc:
+            if turn:
+                raise
             logger.warning("write %s: %s; committing relations as independent memories",
                            raw_node.node_id, exc)
             ops = _independent(ops)

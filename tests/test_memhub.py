@@ -853,7 +853,7 @@ def test_readers_keep_only_real_dialogue(tmp_path: Path) -> None:
     assert "injected hook context" not in dumped_cl
 
 
-def test_build_turns_merges_users_and_drops_orphan_answer() -> None:
+def test_build_turns_keeps_each_user_and_drops_orphan_answer() -> None:
     from memhub.hub.sources import Message
 
     messages = [
@@ -864,7 +864,7 @@ def test_build_turns_merges_users_and_drops_orphan_answer() -> None:
         Message("user", "open", "s", None, 4, 5),
     ]
     done, open_turn = build_turns(messages)
-    assert [(turn.user, turn.assistant) for turn in done] == [("a\nb", "answer")]
+    assert [m["content"] for m in done[0].messages()] == ["a", "b", "answer"]
     assert open_turn is not None and open_turn.user == "open"
 
 
@@ -986,6 +986,14 @@ async def test_scan_all_hosts_through_core(
 ) -> None:
     hub = tmp_path / "hub"
     roots = _seed_transcripts(tmp_path / "home")
+    for host in ("codex", "claude-code"):
+        path, = SOURCE_SPECS[host].discover(roots[host])
+        if host == "codex":
+            _jsonl(path, [{"type": "event_msg", "payload": {"type": "task_complete"}}], mode="a")
+        else:
+            records = [json.loads(line) for line in path.read_bytes().splitlines()]
+            records[-1]["message"]["stop_reason"] = "end_turn"
+            _jsonl(path, records)
     core = _memory_client(hub, fake_embed, fake_llm, fake_jev)
     async with _attached_core(hub, core) as (_app, remote):
         summary = await scan_sources(
@@ -1190,7 +1198,7 @@ def test_install_uninstall_hosts_use_local_proxy(tmp_path: Path, monkeypatch) ->
     # kimi-code recalls on the prompt as well.
     kc_hooks = tomllib.loads((home / ".kimi-code" / "config.toml").read_text())["hooks"]
     assert [h["event"] for h in kc_hooks] == ["UserPromptSubmit", "Stop"]
-    assert all(h["command"].endswith("hook kimi-code --hub-dir " + str(hub)) for h in kc_hooks)
+    assert all(shlex.split(h["command"])[-4:] == ["hook", "kimi-code", "--hub-dir", str(hub)] for h in kc_hooks)
     assert "memhub" in json.loads((home / ".kimi-code" / "mcp.json").read_text())["mcpServers"]
     # trae: Claude-style hooks beside the existing one; MCP in the editor's user dir.
     trae_hooks = json.loads((home / ".trae" / "hooks.json").read_text())
@@ -1404,10 +1412,7 @@ def test_cli_capture_hook_and_status(tmp_path: Path, monkeypatch) -> None:
         ),
     )
     assert hook.exit_code == 0
-    context = json.loads(hook.output)["hookSpecificOutput"]["additionalContext"]
-    assert context.startswith("<relevant-memories>") and "PyTorch" in context
-    # agentica speaks the same UserPromptSubmit wire as Claude Code / Codex, so
-    # the very same command and reply shape serve it — no per-host branch.
+    assert hook.output == ""
     agentica = runner.invoke(
         cli_main.app,
         ["hook", "agentica", "--hub-dir", str(hub)],
@@ -1421,11 +1426,7 @@ def test_cli_capture_hook_and_status(tmp_path: Path, monkeypatch) -> None:
         ),
     )
     assert agentica.exit_code == 0
-    reply = json.loads(agentica.output)
-    assert reply == {"hookSpecificOutput": json.loads(hook.output)["hookSpecificOutput"]}
-    assert json.loads(hook.output)["systemMessage"] == "用 <private>…</private> 排除片段；包住整条提问则不记本轮。"
-    assert reply["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
-    assert "PyTorch" in reply["hookSpecificOutput"]["additionalContext"]
+    assert agentica.output == ""
     publish_runtime(base_url="http://127.0.0.1:8765", instance_id="core-1", pid=1, hub_dir=hub)
     status = runner.invoke(
         cli_main.app,
@@ -1705,13 +1706,10 @@ def test_prompt_hook_survives_recalled_conversations_without_a_time(
             ]}
 
     monkeypatch.setattr(cli_hub, "make_client", lambda _hub: FakeRemote())
-    out = runner.invoke(
-        cli_main.app, ["hook", "claude-code", "--hub-dir", str(tmp_path)],
-        input=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "错误码前缀?",
-                          "transcript_path": "/x.jsonl"}, ensure_ascii=False),
-    )
-    assert out.exit_code == 0, out.output
-    context = json.loads(out.output)["hookSpecificOutput"]["additionalContext"]
+    emitted = []
+    monkeypatch.setattr(cli_hub.typer, "echo", emitted.append)
+    cli_hub._recall({"prompt": "错误码前缀?", "transcript_path": "/x.jsonl"}, 8, str(tmp_path), "claude-code")
+    context = json.loads(emitted[0])["hookSpecificOutput"]["additionalContext"]
     assert "QX9" in context and "7.3" in context
     assert "[None]" not in context
     assert "[2026-" in context  # the dated one keeps its time
@@ -1999,7 +1997,7 @@ def test_tool_calls_become_turn_steps_and_tool_output_is_dropped(tmp_path: Path)
     assert "wrote file" not in json.dumps(open_turn.messages())
 
 
-async def test_scan_forwards_tool_steps_and_boundary(tmp_path: Path) -> None:
+async def test_scan_keeps_boundary_without_forwarding_private_tool_arguments(tmp_path: Path) -> None:
     roots = default_source_roots(tmp_path)
     path = roots["claude-code"] / "proj" / "cc-b.jsonl"
     _jsonl(
@@ -2026,7 +2024,8 @@ async def test_scan_forwards_tool_steps_and_boundary(tmp_path: Path) -> None:
                     cursors=CursorStore(tmp_path / "cursors.db"))
     (call,) = sent
     assert (call["workspace_id"], call["branch"]) == ("/w", "b")
-    assert [m["role"] for m in call["messages"]] == ["user", "assistant", "assistant"]
+    assert call["messages"] == [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+    assert "tool_signals" not in call
 
 
 def test_last_digest_due_follows_the_stamp(tmp_path: Path) -> None:
@@ -2583,13 +2582,10 @@ def test_recalled_dialogue_is_dated_and_oldest_first(tmp_path: Path, monkeypatch
             ]}
 
     monkeypatch.setattr(cli_hub, "make_client", lambda _hub: FakeRemote())
-    out = runner.invoke(
-        cli_main.app, ["hook", "agentica", "--hub-dir", str(tmp_path)],
-        input=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "超时?",
-                          "cwd": "/w/repo"}, ensure_ascii=False),
-    )
-    assert out.exit_code == 0, out.output
-    context = json.loads(out.output)["hookSpecificOutput"]["additionalContext"]
+    emitted = []
+    monkeypatch.setattr(cli_hub.typer, "echo", emitted.append)
+    cli_hub._recall({"prompt": "超时?", "cwd": "/w/repo"}, 8, str(tmp_path), "agentica")
+    context = json.loads(emitted[0])["hookSpecificOutput"]["additionalContext"]
     old, new = context.index("一直阻塞不加超时"), context.index("改成默认 300 秒超时")
     assert old < new
     assert f"[{format_time(1_793_500_000)}] 一直阻塞" in context
@@ -2616,13 +2612,10 @@ def test_long_recalled_dialogue_is_cut_to_the_passages_on_the_prompt(
             ]}
 
     monkeypatch.setattr(cli_hub, "make_client", lambda _hub: FakeRemote())
-    out = runner.invoke(
-        cli_main.app, ["hook", "agentica", "--hub-dir", str(tmp_path)],
-        input=json.dumps({"hook_event_name": "UserPromptSubmit",
-                          "prompt": "迁移脚本前要备份 ledger 吗"}, ensure_ascii=False),
-    )
-    assert out.exit_code == 0, out.output
-    context = json.loads(out.output)["hookSpecificOutput"]["additionalContext"]
+    emitted = []
+    monkeypatch.setattr(cli_hub.typer, "echo", emitted.append)
+    cli_hub._recall({"prompt": "迁移脚本前要备份 ledger 吗"}, 8, str(tmp_path), "agentica")
+    context = json.loads(emitted[0])["hookSpecificOutput"]["additionalContext"]
     assert "迁移脚本要先备份 ledger 库" in context
     assert len(context) < cli_hub.RAW_EXCERPT_CHARS + 400 < len(session)
 
@@ -2673,8 +2666,7 @@ def test_agentica_install_replaces_the_old_two_consumers_with_one(tmp_path: Path
 
 
 def test_hook_dispatches_on_the_event_name(tmp_path: Path, monkeypatch) -> None:
-    """``UserPromptSubmit`` recalls and never captures; any other event captures
-    and never prints context."""
+    """前置钩子不预读，完成后才采集。"""
     hub = tmp_path / "hub"
     spawned, recalled = [], []
     monkeypatch.setattr(cli_hub, "_spawn_detached", lambda argv, _log: spawned.append(argv))
@@ -2690,10 +2682,10 @@ def test_hook_dispatches_on_the_event_name(tmp_path: Path, monkeypatch) -> None:
 
     hook("hook", "agentica", hook_event_name="UserPromptSubmit", prompt="q1",
          transcript_path=str(transcript))
-    assert recalled == ["q1"] and spawned == []
+    assert recalled == [] and spawned == []
     hook("hook", "agentica", hook_event_name="run.completed", prompt="q1",
          transcript_path=str(transcript))
-    assert recalled == ["q1"] and len(spawned) == 1
+    assert recalled == [] and len(spawned) == 1
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs node to run the plugin")
@@ -2786,7 +2778,7 @@ def test_cursor_turn_keeps_time_workspace_and_tool_paths_but_no_file_text(
     assert turns == [] and open_turn is not None
     assert open_turn.user == "改一下 a.py"
     assert open_turn.assistant == "改好了"
-    assert open_turn.workspace == str(project)
+    assert open_turn.workspace_path == str(project)
     assert open_turn.at == 1791954960  # 2026-10-14 05:16 UTC
     assert open_turn.branch is None
     wire = json.dumps(open_turn.messages(), ensure_ascii=False)
@@ -2822,7 +2814,7 @@ def test_cursor_read_resumed_mid_file_keeps_workspace_and_uses_each_prompts_time
     messages, _ = SOURCE_SPECS["cursor"].read(path, first_two)
     _, open_turn = build_turns(messages)
     assert open_turn.user == "二"
-    assert open_turn.workspace == str(project)
+    assert open_turn.workspace_path == str(project)
     assert open_turn.at == 1792038600  # 2026-10-15 04:30 UTC
 
 
@@ -2853,18 +2845,30 @@ def test_cursor_project_that_no_longer_exists_is_placed_from_tool_paths(tmp_path
         ],
     )
     messages, _ = SOURCE_SPECS["cursor"].read(path, 0)
-    assert build_turns(messages)[1].workspace == str(gone)
+    assert build_turns(messages)[1].workspace_path == str(gone)
 
 
 def test_cursor_slug_matching_two_directories_is_left_undecided(tmp_path: Path) -> None:
     (tmp_path / "a-b").mkdir()
     (tmp_path / "a" / "b").mkdir(parents=True)
     assert _workspace_of_slug(_slug(str(tmp_path / "a-b"))) is None
+
+
+def _directory_link(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("当前 Windows 账户缺少创建符号链接的特权")
+        raise
+
+
+def test_cursor_slug_matching_symlink_is_unambiguous(tmp_path: Path) -> None:
     # A symlink to the same directory is one directory, not an ambiguity.
     (tmp_path / "c").mkdir()
     (tmp_path / "d-e").mkdir()
-    (tmp_path / "d").symlink_to(tmp_path / "c")
-    (tmp_path / "c" / "e").symlink_to(tmp_path / "d-e")
+    _directory_link(tmp_path / "d", tmp_path / "c")
+    _directory_link(tmp_path / "c" / "e", tmp_path / "d-e")
     assert _workspace_of_slug(_slug(str(tmp_path / "d-e"))) in (
         str(tmp_path / "d-e"), str(tmp_path / "d" / "e"),
     )
@@ -2951,15 +2955,10 @@ def test_cursor_prompt_hook_replies_additional_context_scoped_to_workspace_root(
             ]}
 
     monkeypatch.setattr(cli_hub, "make_client", lambda _hub: FakeRemote())
-    out = runner.invoke(
-        cli_main.app, ["hook", "cursor", "--hub-dir", str(tmp_path)],
-        input=json.dumps({
-            "hook_event_name": "beforeSubmitPrompt", "cursor_version": "3.27.22",
-            "workspace_roots": ["/w/repo", "/w/other"], "prompt": "测试命令?",
-        }, ensure_ascii=False),
-    )
-    assert out.exit_code == 0, out.output
-    reply = json.loads(out.output)
+    emitted = []
+    monkeypatch.setattr(cli_hub.typer, "echo", emitted.append)
+    cli_hub._recall({"prompt": "测试命令?", "workspace_roots": ["/w/repo", "/w/other"]}, 8, str(tmp_path), "cursor")
+    reply = json.loads(emitted[0])
     assert list(reply) == ["additional_context"]
     assert reply["additional_context"].startswith("<relevant-memories>")
     assert "uv run pytest" in reply["additional_context"]
@@ -3319,7 +3318,7 @@ def test_doctor_only_reports_broken_dsh_capture(
         assert detail in rows[0]["detail"]
 
 
-def test_trae_hook_recalls_then_captures_prompt_and_answer(tmp_path: Path, monkeypatch) -> None:
+def test_trae_hook_only_captures_prompt_and_answer(tmp_path: Path, monkeypatch) -> None:
     recalled: list[dict] = []
     written: list[dict] = []
 
@@ -3352,10 +3351,7 @@ def test_trae_hook_recalls_then_captures_prompt_and_answer(tmp_path: Path, monke
 
     asked = hook("trae", hook_event_name="UserPromptSubmit", prompt="接口超时多少?")
     assert asked.exit_code == 0, asked.output
-    context = json.loads(asked.output)["hookSpecificOutput"]
-    assert context["hookEventName"] == "UserPromptSubmit"
-    assert "接口超时是 7 秒" in context["additionalContext"]
-    assert recalled[0]["workspace"] == "/w/app" and written == []
+    assert asked.output == "" and recalled == [] and written == []
 
     answered = hook("trae", hook_event_name="Stop", last_assistant_message="是 7 秒")
     assert answered.exit_code == 0 and answered.output == ""
@@ -3376,60 +3372,15 @@ def test_trae_hook_recalls_then_captures_prompt_and_answer(tmp_path: Path, monke
     assert ignored.exit_code == 0 and ignored.output == "" and recalled == []
 
 
-def test_kimi_code_prompt_hook_replies_plain_text(tmp_path: Path, monkeypatch) -> None:
-    """kimi-code adds whatever the hook prints to the context and reads no JSON, so a
-    JSON reply would reach the model as raw JSON."""
+@pytest.mark.parametrize("host", ["kimi-code", "kiro", "copilot", "zcode", "cursor"])
+def test_prompt_hook_does_not_prefetch(tmp_path: Path, monkeypatch, host: str) -> None:
+    monkeypatch.setattr(cli_hub, "make_client", lambda *_: pytest.fail("不应调用 Hub"))
+    payload = {"session_id": "s", "prompt": "别查记忆"}
+    if host == "zcode":
+        payload["hookEventName"] = "UserPromptSubmit"
+    out = runner.invoke(cli_main.app, ["hook", host, "--hub-dir", str(tmp_path)], input=json.dumps(payload))
+    assert out.exit_code == 0 and not out.output
 
-    class FakeRemote:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_exc):
-            return None
-
-        async def recall(self, **kwargs):
-            empty = {k: [] for k in ("profile", "proactive", "normal", "raw", "schema", "catalog")}
-            return {"memories": empty, "conversations": [
-                {"session_id": "mcp:a", "content": "错误码前缀是 QX9", "memory_at": 1_793_600_000},
-            ]}
-
-    monkeypatch.setattr(cli_hub, "make_client", lambda _hub: FakeRemote())
-    out = runner.invoke(
-        cli_main.app, ["hook", "kimi-code", "--hub-dir", str(tmp_path)],
-        input=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s", "cwd": "/w",
-                          "prompt": "错误码前缀?"}, ensure_ascii=False),
-    )
-    assert out.exit_code == 0, out.output
-    assert out.output.startswith("<relevant-memories>") and "QX9" in out.output
-    assert "hookSpecificOutput" not in out.output
-
-    # Kiro also reads plain stdout from UserPromptSubmit.
-    kiro_out = runner.invoke(
-        cli_main.app, ["hook", "kiro", "--hub-dir", str(tmp_path)],
-        input=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s", "cwd": "/w",
-                          "prompt": "错误码前缀?"}, ensure_ascii=False),
-    )
-    assert kiro_out.exit_code == 0, kiro_out.output
-    assert kiro_out.output.startswith("<relevant-memories>") and "QX9" in kiro_out.output
-
-    # Copilot command hooks only read top-level additionalContext, and may omit hook_event_name.
-    cp_out = runner.invoke(
-        cli_main.app, ["hook", "copilot", "--hub-dir", str(tmp_path)],
-        input=json.dumps({"sessionId": "s", "cwd": "/w", "prompt": "错误码前缀?"}, ensure_ascii=False),
-    )
-    assert cp_out.exit_code == 0, cp_out.output
-    cp_reply = json.loads(cp_out.output)
-    assert list(cp_reply) == ["additionalContext"]
-    assert cp_reply["additionalContext"].startswith("<relevant-memories>")
-
-    # ZCode sends camelCase hookEventName / sessionId and reads hookSpecificOutput.
-    zc_out = runner.invoke(
-        cli_main.app, ["hook", "zcode", "--hub-dir", str(tmp_path)],
-        input=json.dumps({"hookEventName": "UserPromptSubmit", "sessionId": "s", "cwd": "/w",
-                          "prompt": "错误码前缀?"}, ensure_ascii=False),
-    )
-    assert zc_out.exit_code == 0, zc_out.output
-    assert "QX9" in json.loads(zc_out.output)["hookSpecificOutput"]["additionalContext"]
 
 
 def test_locate_transcript_for_new_hosts(tmp_path: Path) -> None:
@@ -3879,14 +3830,13 @@ async def test_core_can_exclude_original_subdir_from_cli_recall(
 
         result = await asyncio.to_thread(runner.invoke, cli_main.app, invocation, input=payload)
         assert result.exit_code == 0, result.exception
-        assert len(seen) == 1
         if entrypoint == "hook":
             assert result.output == ""
         else:
             body = json.loads(result.output)
             assert body["skipped"] == "excluded"
             assert not any(body["memories"].values()) and body["conversations"] == []
-        assert seen == [str(private)]
+        assert seen == ([] if entrypoint == "hook" else [str(private)])
     await core.aclose()
 
 
@@ -4072,8 +4022,16 @@ def test_excluded_workspace_matches_subdir_worktree_and_remote(tmp_path: Path, m
     assert is_excluded_workspace(str(checkout), "~/project/**")
     assert is_excluded_workspace(str(checkout), "remote:team/project")
     assert not is_excluded_workspace(str(checkout), "remote:other/project")
+
+
+def test_excluded_workspace_matches_symlink(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    primary = tmp_path / "project"
+    private = primary / "nested" / "private"
+    private.mkdir(parents=True)
     alias = tmp_path / "project-alias"
-    alias.symlink_to(primary, target_is_directory=True)
+    _directory_link(alias, primary)
     assert is_excluded_workspace(str(private), "~/project-alias/**/private")
 
 
@@ -4224,9 +4182,7 @@ async def test_doctor_command_and_hook_health_warning_on_failed_writes(
             ),
         )
         assert hook_out.exit_code == 0, hook_out.output
-        injected = json.loads(hook_out.output)["hookSpecificOutput"]["additionalContext"]
-        assert "⚠️ MemHub 后台有 1 条记忆写入失败" in injected
-        assert "memhub doctor" in injected
+        assert hook_out.output == ""
 
         # `doctor` probes the daemon over its socket; this Core lives inside the test
         # process, so hand it the live status the way the socket probe would.
@@ -4798,7 +4754,8 @@ async def test_agentica_skips_automated_turns_cron_sources_and_compact_preambles
 
     t1_msgs = written[0]["messages"]
     assert t1_msgs == [
-        {"role": "user", "content": "把 gpt-6.1-sol 换成 gpt-5.4\n限流控制在 45 QPM"},
+        {"role": "user", "content": "把 gpt-6.1-sol 换成 gpt-5.4"},
+        {"role": "user", "content": "限流控制在 45 QPM"},
         {"role": "assistant", "content": "已切换为 gpt-5.4 并按 45 QPM 限流。"},
     ]
     assert "tool_signals" not in written[0]
@@ -4918,6 +4875,7 @@ def test_install_host_exclusive_disables_native_memory_and_doctor_warns(
     # Doctor flags wired hosts with active built-in memory.
     empty_path = tmp_path / "empty-bin"
     empty_path.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", str(empty_path))
     monkeypatch.setenv("MEMHUB_JEV_API_KEY", "k")

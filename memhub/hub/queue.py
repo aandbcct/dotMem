@@ -200,7 +200,7 @@ class HubWriteQueue:
                         encoded,
                         int(raw_only),
                         "pending",
-                        payload.get("memory_at") or now,
+                        payload["memory_at"] if payload.get("memory_at") is not None else now,
                         now,
                         now,
                     ),
@@ -335,7 +335,7 @@ class HubWriteQueue:
         payload = json.loads(row["payload"])
         payload["raw_only"] = bool(row["raw_only"])
         # A write that names no time happened when it arrived (MCP / `remember`).
-        payload["memory_at"] = payload.get("memory_at") or row["event_at"]
+        payload["memory_at"] = row["event_at"]
         return str(row["request_id"]), payload
 
     def _finish_ok(self, request_id: str, *, raw_only: bool, result: dict) -> None:
@@ -343,8 +343,8 @@ class HubWriteQueue:
         refs = result.get("_payload_refs")
         if refs is not None:
             result = {k: v for k, v in result.items() if k != "_payload_refs"}
-        # 非延后任务完成后只留请求定位。旧入口尚未提供原话号时仍可按原载荷提升。
-        stored_raw = raw_only and result.get("outcome", "raw") == "raw"
+        # 旧入口只有真正生成原话号时才允许提升，空轨迹没有可提炼的材料。
+        stored_raw = raw_only and result.get("outcome", "raw") == "raw" and result.get("memory_id") != ""
         compact = None if stored_raw and refs is None else json.dumps(
             {**(refs or {}), "request_id": request_id}, ensure_ascii=False
         )
