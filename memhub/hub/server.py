@@ -1,9 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Loopback-first MemHub Core: bearer HTTP, durable evidence, one writer per store.
-
-Recall always reads this device's store. With a sync target in ``hub.json`` the
-Core also replicates the store's change log (``memhub.sync``); other devices'
-Cores can sync against this one through ``/v1/hub/log/*``."""
+"""个人档案服务。多端直连同一实例，整库恢复只使用冷副本。"""
 
 from __future__ import annotations
 
@@ -27,7 +23,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from memhub import __version__
-from memhub.client import MemoryClient, _format_dialogue, _prepare_write_text
+from memhub.client import MemoryClient, _format_dialogue, _opening_hub_store, _prepare_write_text
 from memhub.coding.preproc import has_any_tool_message
 from memhub.coding.types import PROCEDURE_KIND
 from memhub.config import Settings
@@ -44,12 +40,10 @@ from memhub.hub.browse import (
 )
 from memhub.hub.capture import DshCapture
 from memhub.hub.config import (
-    SyncConfig,
     format_time,
     hub_root,
     hub_settings,
     load_or_create_runtime_token,
-    load_sync_config,
     publish_runtime,
     unpublish_runtime,
 )
@@ -58,7 +52,6 @@ from memhub.hub.intake import HubContext, HubWriteRequest, is_shared, locate_una
 from memhub.hub.redact import sanitize_text
 from memhub.hub import lookup, visibility
 from memhub.retrieval.hybrid_engine import hub_query
-from memhub.hub.sync import HubSyncer, SyncBackend, project_received
 from memhub.isolation import build_filter
 from memhub.locking import exclusive_file
 from memhub.retrieval.reader import Reader
@@ -116,15 +109,6 @@ class HubRecallRequest(BaseModel):
     include_stale_intentions: bool = False
 
 
-class HubLogExport(BaseModel):
-    after: dict[str, int] = {}
-    limit: int = 200
-
-
-class HubLogImport(BaseModel):
-    entries: list[dict]
-
-
 class HubMemoryEdit(BaseModel):
     content: str
 
@@ -132,19 +116,18 @@ class HubMemoryEdit(BaseModel):
 UI_PAGE = Path(__file__).with_name("ui.html")
 
 
-def _instance_id(root: Path, client: MemoryClient | None, api_key: str | None) -> str:
+def _instance_id(root: Path, client: MemoryClient | None) -> str:
     """只在独占锁内建立新档案，不能先打开存储或覆盖旧实例的身份。"""
     path = root / "instance-id"
     marker = root / "shared-memory.json"
     expected = os.environ.get("MEMHUB_HUB_INSTANCE_ID")
+    if expected is not None and (not expected or expected.strip() != expected):
+        raise RuntimeError("invalid Hub instance id")
     if marker.exists():
         info = json.loads(marker.read_text(encoding="utf-8"))
         value = path.read_text(encoding="utf-8").strip() if path.exists() else ""
         if not value or info != {"format": 1, "instance_id": value} or (expected and expected != value):
             raise RuntimeError("shared memory format or instance mismatch")
-        token = root / "runtime-token"
-        if api_key and token.exists() and token.read_text(encoding="utf-8").strip() != api_key:
-            raise RuntimeError("Hub token mismatch")
         return value
 
     # 登录服务可在首次启动前创建日志；嵌入式调用者已自行打开其指定存储。
@@ -459,10 +442,6 @@ def create_hub_app(
     published_base_url: str = "http://127.0.0.1:8765",
     queue_retry_seconds: float = 30.0,
     digest_min_hours: float = 24.0,
-    sync: SyncConfig | None = None,
-    sync_backend: SyncBackend | None = None,
-    sync_interval_seconds: float = 300.0,
-    sync_pull_seconds: float = 60.0,
 ) -> FastAPI:
     """Create the personal Hub Core; one process owns one local store.
 
@@ -474,14 +453,8 @@ def create_hub_app(
     when pending System 2 evidence exists and the last successful auto-digest
     was at least ``digest_min_hours`` ago. ``digest_min_hours <= 0`` turns that
     off. The stamp is ``digest-at`` in the Hub root; a failed run does not write it.
-
-    ``sync`` (default: ``hub.json``) replicates this store. Only one store of a
-    replica set digests: the remote Core for ``http`` / ``ssh``, the first device
-    to sync for ``dir`` / ``git``. The others receive its schemas.
     """
     root = hub_root(hub_dir)
-    sync_cfg = sync if sync is not None else load_sync_config(root)
-    owns_client = client is None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -491,7 +464,9 @@ def create_hub_app(
             except portalocker.exceptions.AlreadyLocked as exc:
                 raise RuntimeError(f"another MemHub Core already owns {root}") from exc
             # 在此校验目录格式，持锁后才可初始化身份。
-            app.state.instance_id = _instance_id(root, client, api_key)
+            if (root / "hub.json").exists():
+                raise RuntimeError("legacy sync configuration; inventory before import")
+            app.state.instance_id = _instance_id(root, client)
             resolved_key = load_or_create_runtime_token(root, token=api_key)
             app.state.api_key = resolved_key
             publish_runtime(
@@ -501,44 +476,28 @@ def create_hub_app(
                 hub_dir=root,
             )
             stack.callback(unpublish_runtime, app.state.instance_id, os.getpid(), root)
-            async with running_core(app):
+            core_client = client
+            if core_client is None:
+                config = settings or hub_settings(root)
+                if Path(config.storage_dir).resolve() != root / "store":
+                    raise RuntimeError("Hub store must be inside the locked directory")
+                token = _opening_hub_store.set(root / "store")
+                try:
+                    core_client = MemoryClient(settings=config)
+                finally:
+                    _opening_hub_store.reset(token)
+            async with running_core(app, core_client):
                 yield
 
     @asynccontextmanager
-    async def running_core(app: FastAPI):
-        core_client: MemoryClient | None = None
+    async def running_core(app: FastAPI, core_client: MemoryClient = client):
         queue: HubWriteQueue | None = None
-        syncer: HubSyncer | None = None
         capture: DshCapture | None = None
-        app.state.syncer = None
         app.state.recall_history = _RecallHistory()
         try:
-            core_client = client or MemoryClient(
-                settings=settings or hub_settings(root)
-            )
             app.state.client = core_client
             app.state.project_views = ProjectViewCache()
             app.state.retired_claims = _RetiredClaimsIndex()
-
-            async def configure_sync(cfg: SyncConfig | None, backend=None) -> None:
-                """(Re)start replication for ``cfg``; None stops it."""
-                nonlocal syncer
-                if syncer is not None:
-                    await syncer.close()
-                syncer = None
-                if cfg is not None and cfg.kind:
-                    syncer = HubSyncer(
-                        core_client,
-                        cfg,
-                        hub_dir=root,
-                        backend=backend,
-                        interval_seconds=sync_interval_seconds,
-                        pull_seconds=sync_pull_seconds,
-                    )
-                app.state.syncer = syncer
-
-            await configure_sync(sync_cfg, sync_backend)
-            app.state.configure_sync = configure_sync
 
             async def process(payload: dict[str, Any]) -> dict[str, Any]:
                 if payload.get("mode") in ("store_file", "extract_file", "attach"):
@@ -587,8 +546,6 @@ def create_hub_app(
                         workspace_remote=workspace_remote,
                         tool_signals=tool_signals,
                     )
-                if syncer is not None:
-                    syncer.kick()
                 response = result.to_dict()
                 if payload["raw_only"] and response.get("memory_id"):
                     # 旧 SDK 用单个 L0 存格式化对话。保留实际位置，不按正文中可能出现的角色前缀拆句。
@@ -614,15 +571,11 @@ def create_hub_app(
                 # decide whether this spends a model call.
                 if not last_digest_due(root, min_hours=digest_min_hours):
                     return
-                if syncer is not None and not syncer.digests_here():
-                    return
                 if not core_client.factory.cache.list_pending_s2_scopes():
                     return
                 result = await core_client.digest()
                 if result.processed > 0:
                     write_last_digest_at(root, time.time())
-                    if syncer is not None:
-                        syncer.kick()
 
             auto_digest = core_client.settings.mode == "dual" and digest_min_hours > 0
 
@@ -644,8 +597,6 @@ def create_hub_app(
             )
             app.state.queue = queue
             queue.start()
-            if syncer is not None:
-                syncer.start()
             if core_client.settings.hub_capture_dsh:
                 async def submit_capture(**payload: Any) -> dict[str, Any]:
                     return await submit_write(HubWriteRequest(**payload))
@@ -658,11 +609,9 @@ def create_hub_app(
         finally:
             if capture is not None:
                 await capture.close()
-            if syncer is not None:
-                await syncer.close()
             if queue is not None:
                 await queue.close()
-            if owns_client and core_client is not None:
+            if client is None:
                 await core_client.aclose()
 
     app = FastAPI(
@@ -670,6 +619,8 @@ def create_hub_app(
         version=__version__,
         lifespan=lifespan,
     )
+    # 冷副本演练沿用同一队列，不发布运行地址。
+    app.state.running_core = running_core
     app.state.api_key = api_key or ""
 
     def verify(
@@ -709,7 +660,7 @@ def create_hub_app(
         return {
             "instance_id": app.state.instance_id,
             "sdk_version": __version__,
-            "capabilities": [],
+            "capabilities": ["shared_memory"],
             "scope": {
                 "app_id": resolved.default_app_id,
                 "user_id": HUB_USER_ID,
@@ -803,13 +754,6 @@ def create_hub_app(
                 f"⚠️ MemHub 后台有 {failed} 条记忆写入失败（最近原因：{err[:160]}）。"
                 "请在回复开头提醒用户运行 `memhub doctor` 排查或运行 `memhub retry` 重试。"
             )
-        if app.state.syncer is not None:
-            sync_err = app.state.syncer.status().get("last_error")
-            if sync_err:
-                warnings.append(
-                    f"⚠️ MemHub 跨设备同步异常（{str(sync_err)[:160]}）。"
-                    "请提醒用户运行 `memhub doctor` 检查同步状态。"
-                )
         return warnings
 
     @app.get("/v1/hub/conversations/{source_id}", dependencies=[Depends(verify)])
@@ -936,9 +880,6 @@ def create_hub_app(
 
     async def recall_payload(body: HubRecallRequest) -> dict[str, Any]:
         core_client: MemoryClient = app.state.client
-        if app.state.syncer is not None:
-            # Answer from the local store now; newer memories arrive for the next one.
-            app.state.syncer.pull_if_stale()
         memories = SearchMemories()
         conversations = SearchMemories()
         sessions: list[str] = []
@@ -1038,10 +979,6 @@ def create_hub_app(
         return out
 
     install_topic_routes(app, root, verify, recall_payload)
-
-    def embed_identity() -> dict[str, Any]:
-        resolved = app.state.client.settings
-        return {"model": resolved.embed_model, "dim": resolved.embed_dim}
 
     @app.get("/ui", response_class=HTMLResponse)
     async def ui():
@@ -1163,57 +1100,12 @@ def create_hub_app(
         return await legacy_edit(memory_id)
 
     @app.get("/v1/hub/log/heads", dependencies=[Depends(verify)])
-    async def log_heads():
-        vector = app.state.client.factory.vector
-        return {
-            "origin": vector.origin,
-            "embed": embed_identity(),
-            "heads": await asyncio.to_thread(vector.log_heads),
-        }
-
     @app.post("/v1/hub/log/export", dependencies=[Depends(verify)])
-    async def log_export(body: HubLogExport):
-        vector = app.state.client.factory.vector
-        entries = await asyncio.to_thread(
-            vector.export_log, body.after, limit=min(body.limit, 1000)
-        )
-        return {"entries": entries}
-
     @app.post("/v1/hub/log/import", dependencies=[Depends(verify)])
-    async def log_import(body: HubLogImport):
-        """Another device's changes; this Core relays them and digests for it."""
-        core_client: MemoryClient = app.state.client
-        result = await asyncio.to_thread(core_client.factory.vector.import_log, body.entries)
-        await project_received(core_client)
-        syncer = app.state.syncer
-        if core_client.settings.mode == "dual" and (syncer is None or syncer.digests_here()):
-            for app_id, user_id, agent_id in result["scopes"]:
-                core_client.factory.cache.enqueue_s2_task(
-                    user_id=user_id, app_id=app_id, agent_id=agent_id
-                )
-        if result["applied"]:
-            app.state.queue.wake()
-        return {k: v for k, v in result.items() if k != "scopes"}
-
     @app.post("/v1/hub/sync/reload", dependencies=[Depends(verify)])
-    async def sync_reload():
-        """Pick up ``hub.json`` after ``memhub connect`` / ``memhub disconnect``."""
-        await app.state.configure_sync(load_sync_config(root))
-        if app.state.syncer is not None:
-            app.state.syncer.start()
-        return {"sync": app.state.syncer.status() if app.state.syncer else None}
-
     @app.post("/v1/hub/sync", dependencies=[Depends(verify)])
-    async def sync_now(compact: bool = False):
-        """One sync cycle; ``compact=true`` also folds the log into a snapshot."""
-        if app.state.syncer is None:
-            raise HTTPException(
-                status_code=400, detail="no sync target; run `memhub connect`"
-            )
-        try:
-            return await app.state.syncer.run_once(compact=True if compact else None)
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+    async def replication_removed():
+        raise HTTPException(status_code=410, detail="共享档案不支持日志复制，请直连同一 Hub")
 
     @app.get("/v1/hub/status", dependencies=[Depends(verify)])
     async def status():
@@ -1263,7 +1155,7 @@ def create_hub_app(
                 "last_at": format_time(read_last_digest_at(root)),
                 "last_error": app.state.queue.last_idle_error,
             },
-            "sync": app.state.syncer.status() if app.state.syncer is not None else None,
+            "sync": None,
             "recall": app.state.recall_history.status(),
         }
 

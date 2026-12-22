@@ -69,6 +69,35 @@ async def test_project_from_description_and_selection(lookup, fake_llm, reverse)
     assert detail["relations"][0]["to"] == obj["id"]
 
 
+async def test_description_competes_on_distinguishing_terms(lookup, fake_llm, fake_embed, monkeypatch):
+    _, http = lookup
+    calls = []
+
+    def embed(text):
+        calls.append(text)
+        # 两个身份都通过语义门槛，模拟共享描述很相似的邻居。
+        if text.startswith("白露"):
+            return [0.8, 0.6] + [0.0] * 62
+        return [1.0] + [0.0] * 63
+
+    monkeypatch.setattr(fake_embed, "embed_sync", embed)
+    for name, topic in (("青禾", "个人助理"), ("白露", "个人理财"), ("云杉", "个人助理")):
+        entity = dict(name=name, type="project")
+        await add(http, fake_llm, name, f"{name}是我的{topic}项目。",
+                  [dict(entity, role="subject", identity=True)])
+        await add(http, fake_llm, name + "进度", f"{name}完成联调。",
+                  [dict(entity, role="project")], kind="progress")
+
+    calls.clear()
+    query = "我的个人助理项目进度"
+    result = await ask(http, query)
+    assert calls == [query]
+    assert {o["name"] for o in result["objects"]} == {"青禾", "云杉"}
+    assert {r["content"] for r in result["memories"]["normal"]} == {"青禾完成联调。", "云杉完成联调。"}
+    comparison = await ask(http, "比较个人助理和个人理财项目")
+    assert {o["name"] for o in comparison["objects"]} == {"青禾", "白露", "云杉"}
+
+
 async def test_links_and_hidden_support(lookup, fake_llm):
     _, http = lookup
     first, second = "林青负责采购模块。", "采购模块依赖库存服务。"

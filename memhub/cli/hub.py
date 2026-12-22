@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Hub CLI, registered as top-level `memhub` commands (there is no `memhub hub` subcommand).
 
-One loopback Core per device, replicated through a sync target.
+多端连接同一档案服务。
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from statistics import median
 from typing import Any
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode
 
 import httpx
 import typer
@@ -31,7 +31,6 @@ from pydantic import ValidationError
 
 from memhub.hub import hosts as hub_hosts
 from memhub.hub import service as hub_service
-from memhub.hub import sync as hub_sync
 from memhub.hub.browse import (
     canonical_workspace,
     current_rows,
@@ -41,15 +40,12 @@ from memhub.hub.browse import (
 from memhub.hub.client import HubClient
 from memhub.hub.config import (
     CursorStore,
-    SyncConfig,
-    clear_sync_config,
     format_time,
     hub_root,
     hub_settings,
     load_sync_config,
     resolve_hub_config,
     runtime_status,
-    save_sync_config,
 )
 from memhub.hub.redact import sanitize_text
 from memhub.hub.sources import in_wiki_directory
@@ -67,7 +63,7 @@ from memhub.tool_output import (
     clip,
 )
 
-hub_app = typer.Typer(help="MemHub：每台设备一个本地 Core，跨 CLI 共享个人记忆，可跨设备同步")
+hub_app = typer.Typer(help="MemHub：多端直连同一 Hub 共享个人记忆")
 HubDir = typer.Option(None, "--hub-dir", help="Hub 根目录（默认 ~/.memhub）")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 # Hosts whose hook payload carries the turn itself (prompt on submit, answer on stop),
@@ -153,180 +149,22 @@ def _spawn_detached(argv: list[str], log_path: Path) -> None:
         )
 
 
-def _validate_base_url(base_url: str) -> str:
-    value = base_url.rstrip("/")
-    parsed = urlparse(value)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise typer.BadParameter("URL must be an absolute http(s) URL")
-    if parsed.scheme != "https" and parsed.hostname not in LOOPBACK_HOSTS:
-        raise typer.BadParameter(
-            "a remote Core must be reached over HTTPS; use `connect ssh` otherwise"
-        )
-    return value
-
-
-SYNC_KINDS = ("dir", "git", "http", "ssh")
-
-
-def _sync_config(
-    kind: str, target: str, *, api_key: str, ssh_arg: list[str], remote_command: str
-) -> SyncConfig:
-    if kind == "dir":
-        path = Path(target).expanduser().resolve()
-        return SyncConfig(kind="dir", target=str(path))
-    if kind == "git":
-        return SyncConfig(kind="git", target=target)
-    if kind == "http":
-        if not api_key:
-            raise typer.BadParameter("connect http needs --api-key (the server's runtime-token)")
-        return SyncConfig(kind="http", target=_validate_base_url(target), api_key=api_key)
-    if kind == "ssh":
-        return SyncConfig(
-            kind="ssh", target=target, ssh_args=list(ssh_arg), remote_command=remote_command
-        )
-    raise typer.BadParameter(f"unknown kind {kind!r}; choose from {', '.join(SYNC_KINDS)}")
-
-
-def _check_target(cfg: SyncConfig, hub_dir: str | None) -> None:
-    """Reach the target once before saving it, so a typo fails here, not silently later."""
-    if cfg.kind == "dir":
-        Path(cfg.target).mkdir(parents=True, exist_ok=True)
-        return
-    if cfg.kind == "git":
-        result = subprocess.run(
-            ["git", "ls-remote", cfg.target], capture_output=True, text=True, timeout=120
-        )
-        if result.returncode != 0:
-            raise typer.BadParameter(f"cannot reach {cfg.target}: {result.stderr.strip()}")
-        return
-    settings = hub_settings(hub_dir)
-    try:
-        hub_sync.make_backend(cfg, hub_dir).open(
-            {"model": settings.embed_model, "dim": settings.embed_dim}, ""
-        )
-    except hub_sync.SyncError as exc:
-        hint = (
-            " Is `memhub install-service` running there, and does `ssh` "
-            "reach it without a password prompt?"
-            if cfg.kind == "ssh"
-            else ""
-        )
-        raise typer.BadParameter(f"{exc}.{hint}") from exc
-
-
-async def _local_core(hub_dir: str | None, method: str, path: str) -> dict[str, Any] | None:
-    """Call the Core on this machine; None when it is not running."""
-    try:
-        async with make_client(hub_dir) as client:
-            return await client.relay(method, path)
-    except (RuntimeError, httpx.TransportError):
-        return None
-
-
-@hub_app.command("connect")
-def hub_connect(
-    kind: str = typer.Argument(..., help="dir | git | http | ssh"),
-    target: str = typer.Argument(
-        ...,
-        help="dir: 同步文件夹（iCloud Drive / Dropbox / Syncthing / NAS）；"
-        "git: 仓库地址；http: 远端 Core 的 https URL；ssh: user@server 或 ~/.ssh/config 的 Host",
-    ),
-    api_key: str = typer.Option("", "--api-key", help="http：远端 Core 的 runtime-token"),
-    ssh_arg: list[str] = typer.Option(
-        [], "--ssh-arg", help="ssh：透传给 ssh 的参数，可重复，如 --ssh-arg=-p --ssh-arg=2222"
-    ),
-    remote_command: str = typer.Option(
-        "memhub", "--remote-command", help="ssh：服务器上运行 memhub 的命令"
-    ),
-    hub_dir: str | None = HubDir,
-) -> None:
-    """让本机记忆与其它设备同步。记忆始终在本机检索；同步只交换变更日志。"""
-    cfg = _sync_config(
-        kind, target, api_key=api_key, ssh_arg=ssh_arg, remote_command=remote_command
-    )
-    _check_target(cfg, hub_dir)
-    save_sync_config(cfg, hub_dir)
-
-    async def apply() -> dict[str, Any] | None:
-        if await _local_core(hub_dir, "POST", "/v1/hub/sync/reload") is None:
-            return None
-        try:
-            async with make_client(hub_dir) as client:
-                return await client.sync()
-        except httpx.HTTPStatusError as exc:
-            return {"error": exc.response.text}
-
-    first = asyncio.run(apply())
-    _echo(
-        {
-            "hub_dir": str(hub_root(hub_dir)),
-            "sync": cfg.public_dict(),
-            "first_sync": first
-            if first is not None
-            else "local Core not running; it syncs when `memhub serve` starts",
-        }
-    )
-
-
-@hub_app.command("disconnect")
-def hub_disconnect(hub_dir: str | None = HubDir) -> None:
-    """停止同步。本机记忆保持不变，同步目标上的数据也不删除。"""
-    previous = load_sync_config(hub_dir)
-    removed = clear_sync_config(hub_dir)
-    asyncio.run(_local_core(hub_dir, "POST", "/v1/hub/sync/reload"))
-    _echo(
-        {
-            "hub_dir": str(hub_root(hub_dir)),
-            "sync_enabled": False,
-            "removed_sync": previous.public_dict() if previous else None,
-            "message": "sync disconnected"
-            if removed
-            else "already disconnected (no sync target was configured)",
-        }
-    )
-
-
-@hub_app.command("sync")
-def hub_sync_now(
-    compact: bool = typer.Option(
-        False,
-        "--compact",
-        help="同时把同步目标上的日志折叠成快照（只在负责 digest 的设备上生效；"
-        "平时日志超过阈值会自动折叠）",
-    ),
-    hub_dir: str | None = HubDir,
-) -> None:
-    """立刻与同步目标交换一次变更（Core 平时会自动同步）。"""
-
-    async def run() -> dict[str, Any]:
-        async with make_client(hub_dir) as client:
-            return await client.sync(compact=compact)
-
-    _echo(asyncio.run(run()))
-
-
+@hub_app.command("connect", hidden=True)
+@hub_app.command("sync", hidden=True)
+@hub_app.command("disconnect", hidden=True)
 @hub_app.command("relay", hidden=True)
-def hub_relay(
-    method: str = typer.Argument(...),
-    path: str = typer.Argument(...),
+def replication_removed(
+    args: list[str] = typer.Argument(None),
     hub_dir: str | None = HubDir,
+    api_key: str = typer.Option("", "--api-key"),
+    compact: bool = typer.Option(False, "--compact"),
 ) -> None:
-    """`connect ssh` 的服务端入口：把 stdin 的 JSON 请求转给本机 Core。"""
-    if not path.startswith("/v1/hub/log/"):
-        raise typer.BadParameter("relay only serves /v1/hub/log/*")
-    raw = sys.stdin.read()
-    body = json.loads(raw) if raw.strip() else None
-
-    async def run() -> Any:
-        async with make_client(hub_dir) as client:
-            return await client.relay(method, path, body)
-
-    typer.echo(json.dumps(asyncio.run(run()), ensure_ascii=False))
+    raise typer.BadParameter("共享档案不支持日志复制或 /v1/hub/log/，请通过 HTTPS 直连同一 Hub")
 
 
 @hub_app.command("serve")
 def hub_serve(
-    host: str = typer.Option("127.0.0.1", "--host", help="只允许 loopback 地址"),
+    host: str = typer.Option("127.0.0.1", "--host", help="默认本机；显式配置固定密钥后允许 0.0.0.0（仅私有网络）"),
     port: int = typer.Option(8765, "--port"),
     api_key: str | None = typer.Option(
         None,
@@ -342,18 +180,16 @@ def hub_serve(
     ),
     hub_dir: str | None = HubDir,
 ) -> None:
-    """启动本机 Hub Core；记忆与 Evidence 留在本机 Hub 根目录，按 hub.json 同步。"""
+    """启动个人档案服务，客户端直连同一实例。"""
     import uvicorn
 
     from memhub.hub.server import create_hub_app
 
-    if host not in LOOPBACK_HOSTS:
-        # The bearer token travels in plain HTTP; remote access goes through ssh / TLS.
-        raise typer.BadParameter(
-            "Hub Core listens on loopback only; other devices sync with "
-            "`memhub connect ssh` or through your own HTTPS reverse proxy"
-        )
-    url_host = f"[{host}]" if ":" in host else host
+    if api_key is not None and (not api_key.strip() or api_key.strip() != api_key):
+        raise typer.BadParameter("固定密钥不能为空或带有首尾空白")
+    if host not in LOOPBACK_HOSTS and not (host == "0.0.0.0" and api_key):
+        raise typer.BadParameter("loopback only；私有网络使用 0.0.0.0 时必须指定固定密钥")
+    url_host = "127.0.0.1" if host == "0.0.0.0" else (f"[{host}]" if ":" in host else host)
     app = create_hub_app(
         api_key=api_key,
         hub_dir=hub_dir,
@@ -1801,7 +1637,7 @@ def run_doctor(hub_dir: str | Path | None = None) -> dict[str, Any]:
                 "status": "fail",
                 "detail": (
                     f"hub.json is invalid ({_one_line(sync_cfg_error, 160)}) — "
-                    "run `memhub connect` again or `memhub disconnect`"
+                    "inventory the old Hub before import"
                 ),
                 "required": False,
             }
@@ -1816,20 +1652,10 @@ def run_doctor(hub_dir: str | Path | None = None) -> dict[str, Any]:
             }
         )
     else:
-        sync_info = (remote_status or {}).get("sync") or {}
-        sync_err = sync_info.get("last_error")
-        checks.append(
-            {
-                "name": "Sync target",
-                "status": "warn" if sync_err else "ok",
-                "detail": (
-                    f"{sync_cfg.kind} ({sync_cfg.target}) — error: {sync_err} — run `memhub sync`"
-                    if sync_err
-                    else f"{sync_cfg.kind} ({sync_cfg.target})"
-                ),
-                "required": False,
-            }
-        )
+        checks.append({
+            "name": "Sync target", "status": "fail", "required": False,
+            "detail": "检测到旧 hub.json，请先离线盘点，再改为直连同一 Hub",
+        })
 
     # 5. Detected AI hosts and wiring status.
     detected = hub_hosts.detect_installed_hosts()

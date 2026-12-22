@@ -1,13 +1,5 @@
 # -*- coding: utf-8 -*-
-"""
-@author:XuMing(xuming624@qq.com)
-@description: MemHub home (~/.memhub): the local Core's receipt, the sync
-target, local scan cursors and the Core-owned memory store.
-
-CLI hosts never open the store. They read local transcripts and send them to the
-Core on this machine over loopback HTTP. The Core is the only writer of this
-device's store and replicates it to the sync target in ``hub.json``.
-"""
+"""Hub 的运行回执、直连目标与扫描游标。旧同步配置仅用于识别和盘点。"""
 from __future__ import annotations
 
 import asyncio
@@ -95,6 +87,8 @@ def _token_path(hub_dir: str | Path | None) -> Path:
 
 def save_sync_config(cfg: SyncConfig, hub_dir: str | Path | None = None) -> Path:
     path = _config_path(hub_dir)
+    if (path.parent / "shared-memory.json").exists():
+        raise RuntimeError("共享档案不支持日志复制，请直连同一 Hub")
     tmp = path.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -127,8 +121,11 @@ def load_or_create_runtime_token(
 ) -> str:
     """Return the Core bearer token, creating its 0600 file once."""
     path = _token_path(hub_dir)
-    if token is None and path.is_file():
-        return path.read_text(encoding="utf-8").strip()
+    if path.is_file():
+        value = path.read_text(encoding="utf-8").strip()
+        if not value or (token is not None and token != value):
+            raise RuntimeError("Hub token mismatch")
+        return value
     value = token or secrets.token_urlsafe(32)
     tmp = path.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

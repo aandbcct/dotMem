@@ -3143,6 +3143,9 @@ async def test_dsh_core_watches_live_turns_and_catches_up_on_restart(
     monkeypatch.setitem(SOURCE_SPECS, "dsh", replace(SOURCE_SPECS["dsh"], root=str(root)))
     hub = tmp_path / "hub"
     settings = Settings(storage_dir=str(hub / "store"), hub_capture_dsh=True)
+    monkeypatch.setattr("memhub.hub.server.MemoryClient", lambda **kw: MemoryClient(
+        embed=fake_embed, llm=fake_llm, jev=fake_jev, **kw
+    ))
     first = root / "project" / "first" / "session.v4.jsonl.zstd"
     live = root / "project" / "live" / "session.v4.jsonl.zstd"
     offline = root / "project" / "offline" / "session.v4.jsonl.zstd"
@@ -3161,41 +3164,36 @@ async def test_dsh_core_watches_live_turns_and_catches_up_on_restart(
             )]
 
     for expected in (1, 3):
-        core = MemoryClient(settings=settings, embed=fake_embed, llm=fake_llm, jev=fake_jev)
-        try:
-            async with _attached_core(hub, core) as (app, remote):
-                await until(lambda: len(rows()) == expected)
-                assert (await remote.status())["capture"]["dsh"]["mode"] == "watch"
-                if expected == 1:
-                    _zstd_jsonl(live, events[:-1])
-                    with CursorStore(hub) as cursors:
-                        await until(lambda: cursors.get("dsh", str(live.resolve())) is not None)
-                    assert len(rows()) == 1
-                    frames = live.parent / "replacement"
-                    _zstd_jsonl(frames, events)
-                    frames.replace(live)
-                    await until(lambda: len(rows()) == 2)
-                    live.touch()  # Duplicate change notifications cannot enqueue another write.
-                    _zstd_jsonl(first, _dsh_events("first", str(tmp_path)))
-                await _drain(app)
-        finally:
-            await core.aclose()
+        app = create_hub_app(api_key="secret", hub_dir=hub, settings=settings)
+        async with app.router.lifespan_context(app), HubClient(
+            base_url="http://hub", api_key="secret", transport=httpx.ASGITransport(app=app)
+        ) as remote:
+            await until(lambda: len(rows()) == expected)
+            assert (await remote.status())["capture"]["dsh"]["mode"] == "watch"
+            if expected == 1:
+                _zstd_jsonl(live, events[:-1])
+                with CursorStore(hub) as cursors:
+                    await until(lambda: cursors.get("dsh", str(live.resolve())) is not None)
+                assert len(rows()) == 1
+                frames = live.parent / "replacement"
+                _zstd_jsonl(frames, events)
+                frames.replace(live)
+                await until(lambda: len(rows()) == 2)
+                live.touch()  # Duplicate change notifications cannot enqueue another write.
+                _zstd_jsonl(first, _dsh_events("first", str(tmp_path)))
+            await _drain(app)
+            if expected == 3:
+                # 已完成队列只留定位，正文和会话在 Hub 持锁时经原话核对。
+                assert all(set(job) == {"request_id"} for job in rows())
+                with sqlite3.connect(hub / "hub.db") as db:
+                    ids = [json.loads(row[0])["memory_id"] for row in db.execute(
+                        "SELECT result FROM hub_writes ORDER BY rowid"
+                    )]
+                nodes = [app.state.client.factory.vector.get(sid) for sid in ids]
+                assert [n.session_id for n in nodes] == ["dsh:first", "dsh:live", "dsh:offline"]
+                assert "public" in nodes[1].content and "omit" not in nodes[1].content
         if expected == 1:
             _zstd_jsonl(offline, _dsh_events("offline", str(tmp_path)))
-
-    # 已完成队列只留定位，正文和会话以原话为准。
-    assert all(set(job) == {"request_id"} for job in rows())
-    with sqlite3.connect(hub / "hub.db") as db:
-        ids = [json.loads(row[0])["memory_id"] for row in db.execute(
-            "SELECT result FROM hub_writes ORDER BY rowid"
-        )]
-    core = MemoryClient(settings=settings, embed=fake_embed, llm=fake_llm, jev=fake_jev)
-    try:
-        nodes = [core.factory.vector.get(sid) for sid in ids]
-        assert [n.session_id for n in nodes] == ["dsh:first", "dsh:live", "dsh:offline"]
-        assert "public" in nodes[1].content and "omit" not in nodes[1].content
-    finally:
-        await core.aclose()
 
 
 async def test_dsh_write_ids_are_stable_across_scan_batch_sizes(tmp_path: Path) -> None:

@@ -125,6 +125,8 @@ async def test_cli_mcp_same_hub(home, monkeypatch):
         first = saved["result"]["changes"][0]["memory_id"]
         assert await asyncio.to_thread(cli, "write-status", saved["request_id"]) == saved
         assert await asyncio.to_thread(cli, "remember", "青禾周五试用。", "--retry", saved["request_id"]) == saved
+        other = await asyncio.to_thread(cli, "remember", "设备采购已经完成。")
+        second = other["result"]["changes"][0]["memory_id"]
         monkeypatch.chdir(dirs[1])
 
         def trusted(mode, content, target):
@@ -133,14 +135,28 @@ async def test_cli_mcp_same_hub(home, monkeypatch):
                     "request_id": "host-correct", "source": {"client": "host", "session": "S",
                     "message": "M", "role": "user", "at": 1797800001}}
 
-        async with HubClient.from_config(root) as hub:
+        # 第二端只有远端三项配置，既无服务目录，也没有本机回执。
+        with monkeypatch.context() as env:
+            env.setenv("MEMHUB_HUB_URL", url)
+            env.setenv("MEMHUB_HUB_API_KEY", "synthetic-key")
+            env.setenv("MEMHUB_HUB_INSTANCE_ID", (root / "instance-id").read_text().strip())
+            remote = HubClient.from_config(dirs[1])
+        async with remote as hub:
             server = build_hub_mcp(client=hub, resolve_write=trusted)
             detail = await server.call_tool("memory_get", {"memory_id": first})
             assert "青禾" in detail.content[0].text
             changed = await server.call_tool("memory_update", {"memory_id": first, "content": "青禾周六试用。"})
             assert "saved" in changed.content[0].text, changed
+            assert (await hub.get_memory(second))["content"] == "设备采购已经完成。"
+            assert not (dirs[1] / "store").exists()
         current = await asyncio.to_thread(cli, "memory-get", first, "--view", "current", "--json")
         assert current["fact_id"] == first and current["content"] == "青禾周六试用。"
+        async with HubClient.from_config(root) as local_client:
+            old = await local_client.get_memory(first, purpose="history")
+            original = await local_client.get_conversation(old["source_ids"][0], purpose="history", context_turns=0)
+            assert original["conversations"][0]["content"] == "青禾周五试用。"
+            reason = await local_client.get_conversation(current["source_ids"][0], purpose="history", context_turns=0)
+            assert reason["conversations"][0]["content"] == "改到周六"
         clash = await asyncio.to_thread(cli, "memory-update", first, "青禾周日试用。")
         assert clash["result"]["outcome"] == "conflict"
         archive = await asyncio.to_thread(cli, "memory-delete", current["memory_id"])
@@ -149,3 +165,23 @@ async def test_cli_mcp_same_hub(home, monkeypatch):
         if process.poll() is None:
             process.kill()
         process.wait()
+
+def test_wildcard_requires_preset_key_and_publishes_loopback(home, monkeypatch):
+    import uvicorn
+    from memhub.hub import server
+
+    runner = CliRunner()
+    args = ["serve", "--host", "0.0.0.0", "--hub-dir", str(home)]
+    for key in ("", "  "):
+        result = runner.invoke(hub_app, [*args, "--api-key", key])
+        assert result.exit_code != 0
+    assert not (home / "instance-id").exists()
+    startup = {}
+    monkeypatch.setattr(server, "create_hub_app", lambda **kwargs: startup.update(kwargs))
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: startup.update(kwargs))
+    monkeypatch.setenv("MEMHUB_HUB_SERVER_API_KEY", "synthetic")
+    result = runner.invoke(hub_app, args)
+    assert result.exit_code == 0, result.output
+    assert startup["api_key"] == "synthetic"
+    assert startup["host"] == "0.0.0.0"
+    assert startup["published_base_url"] == "http://127.0.0.1:8765"

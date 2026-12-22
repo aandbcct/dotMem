@@ -8,7 +8,7 @@
 
 **多个 Agent 共用一份个人记忆；当场记下事实，事后看出规律。**
 
-- 🔗 **跨工具记忆中枢（Hub）**：[MemHub](https://github.com/shibing624/memhub/blob/main/docs/memhub.md) 让 Claude Code、Codex、Cursor、Agentica、Hermes、CodeBuddy、OpenCode、WorkBuddy、Kimi、DeepSeek Harness、Trae、ZCode、Qoder、Copilot、Kiro、Cline、Pi、OpenClaw 18 种工具读写同一份本地记忆，支持 `memhub ui` 可视化管理与跨设备同步（[多设备同步](https://github.com/shibing624/memhub/blob/main/docs/memhub-server.md)）。
+- 🔗 **跨工具记忆中枢（Hub）**：[MemHub](memhub.md) 让 Claude Code、Codex、Cursor、Agentica、Hermes、CodeBuddy、OpenCode、WorkBuddy、Kimi、DeepSeek Harness、Trae、ZCode、Qoder、Copilot、Kiro、Cline、Pi、OpenClaw 18 种工具读写同一份本地记忆，支持 `memhub ui` 可视化管理与跨设备直连（[多端直连](memhub-server.md)）。
 - 🏆 **生产实测与基准领先**：在线上广告客服两周 A/B 实验中，满意回复率从 64.2% 提至 **72.8%（+13.4%）**、过期引用降低 **79.8%**、人工转接率降低 **9.2%**，同步读中位仅 **38 ms**（P95 92 ms）；在 540 题跨天业务基准 **Ad-MemBench** 上完整率 **93.70%**、过期率仅 **0.46%**；在全量 **LoCoMo（80.84%）**、**LongMemEval-S（88.20%）** 与 **PersonaMem-v2（51.24%）** 上全面第一。详见 [评测与论文实验](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md) 与 [技术论文 PDF](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf)（已上传 arXiv，待正式挂出）。
 - 🧠 **快慢双系统**：System 1 在对话时实时记住你的事实、偏好和状态变化（旧说法自动保留在历史链）；System 2 在后台跨多次对话归纳你的长期习惯与行事风格。
 - 🛠️ **工程排障自动沉淀**：编码会话自动把「问题 → 根因与方案 → 涉及文件」提炼为可复用的工程经验，下次遇到类似问题直接带出。
@@ -17,32 +17,23 @@
 
 | 我想… | 看这里 |
 |---|---|
-| 让我常用的 AI 工具共享记忆（含 `memhub ui` 与跨电脑同步） | [MemHub](https://github.com/shibing624/memhub/blob/main/docs/memhub.md) · [多设备同步](https://github.com/shibing624/memhub/blob/main/docs/memhub-server.md) |
+| 让我常用的 AI 工具共享记忆（含 `memhub ui` 与跨电脑直连） | [MemHub](memhub.md) · [多端直连](memhub-server.md) |
 | 给自己的 Agent / 应用加长期记忆（含 Coding 经验） | [安装](https://github.com/shibing624/memhub/blob/main/docs/getting-started/installation.md) → [快速开始](https://github.com/shibing624/memhub/blob/main/docs/getting-started/quickstart.md) |
-| 接入 Agentica、Claude Code、Hermes 等框架 | [生态集成](https://github.com/shibing624/memhub/blob/main/docs/integrations.md) |
+| 接入 Agentica、Claude Code、Hermes 等框架 | [生态集成](integrations.md) |
 | 通过 MCP 或 REST 接入 | [MCP / REST](https://github.com/shibing624/memhub/blob/main/docs/mcp_integration.md) |
 | 看线上 A/B、Ad-MemBench 与公开基准数据 | [评测与论文实验](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md) · [论文 PDF](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf) |
 
 ## 接入本机 AI 工具
 
+按[部署说明](memhub-server.md)从本仓安装并启动一个 Hub，或直连同一已有实例。激活客户端环境后执行：
+
 ```bash
-pip install "memhub[all]"
-
-# 1. 启动后台常驻服务（开机自启）
-memhub install-service
-
-# 2. 接入你正在用的 AI 工具（不带参数会自动探测本机已安装的工具）
-memhub install-host
-memhub install-host claude-code
 memhub install-host codex
-
-# 3.（可选）导入已有历史会话
-memhub scan --source claude-code
-
-# 4. 在浏览器可视化管理记忆，或绑定私有 Git 仓库跨设备同步
+memhub recall "青禾进度"
 memhub ui
-memhub connect git git@github.com:you/my-memory.git
 ```
+
+独立 SDK 使用自己的数据目录，不能直写 Hub 档案。
 
 ## 三行 Python SDK
 

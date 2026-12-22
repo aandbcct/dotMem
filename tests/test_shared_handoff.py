@@ -78,7 +78,7 @@ async def test_handoff(hub):
 
 async def test_skip_replay(hub):
     app, http = hub
-    assert "shared_memory" not in (await http.get("identity")).json()["capabilities"]
+    assert "shared_memory" in (await http.get("identity")).json()["capabilities"]
     invalid = await http.post("writes", json={"mode": "unknown", "content": "敏感数据"})
     assert invalid.status_code == 422 and "敏感数据" not in invalid.text
     original = write("skip", "<private>敏感数据</private>")
@@ -139,3 +139,36 @@ async def test_recall_three_groups(hub, fake_embed, monkeypatch):
         assert item["state"] == "current" and item["use"] == "normal"
         assert item["fact_id"] == item["memory_id"] and item["mood"] == "inferred"
         assert item["source_ids"] == item["objects"] == []
+
+async def test_sdk_cannot_reopen_hub(tmp_path, fake_embed, fake_llm, fake_jev):
+    providers = {"embed": fake_embed, "llm": fake_llm, "jev": fake_jev}
+    (tmp_path / "shared-memory.json").write_text('{"format":1,"instance_id":"hub"}')
+    for path in (tmp_path, tmp_path / "store"):
+        with pytest.raises(RuntimeError, match="Hub 独占"):
+            MemoryClient(storage_dir=str(path), **providers)
+    assert not (tmp_path / "store").exists()
+    independent = MemoryClient(storage_dir=str(tmp_path / "sdk"), **providers)
+    await independent.aclose()
+
+
+async def test_preset_instance_rejects_new_token_and_old_sync(tmp_path, monkeypatch, fake_embed, fake_llm, fake_jev):
+    monkeypatch.setenv("MEMHUB_HUB_INSTANCE_ID", "preset")
+    core = MemoryClient(storage_dir=str(tmp_path / "store"), mode="system1",
+                        embed=fake_embed, llm=fake_llm, jev=fake_jev)
+    try:
+        app = create_hub_app(hub_dir=tmp_path, client=core, api_key="synthetic")
+        async with app.router.lifespan_context(app):
+            assert app.state.instance_id == "preset"
+        assert not (tmp_path / "runtime.json").exists()
+        wrong = create_hub_app(hub_dir=tmp_path, api_key="different")
+        with pytest.raises(RuntimeError, match="token mismatch"):
+            async with wrong.router.lifespan_context(wrong):
+                pytest.fail("不能覆盖原密钥")
+        assert (tmp_path / "runtime-token").read_text().strip() == "synthetic"
+        (tmp_path / "hub.json").write_text('{"sync":{"kind":"dir","target":"old"}}')
+        with pytest.raises(RuntimeError, match="inventory"):
+            async with app.router.lifespan_context(app):
+                pytest.fail("不能继续复制旧设备日志")
+        assert not (tmp_path / "runtime.json").exists()
+    finally:
+        await core.aclose()

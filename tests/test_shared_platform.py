@@ -122,19 +122,12 @@ import memhub.hub.mcp
 from memhub.hub import server
 from memhub.cli.main import app
 from memhub.client import MemoryClient
+# 替身仅提取合成用户原句，不把完整提示词当作事实。
+def extract(system, user):
+    return {"facts": [{"content": user.split("[user]: ")[-1].splitlines()[0], "speaker": "user"}]}
 server.MemoryClient = lambda **kw: MemoryClient(
-    embed=FakeEmbedService(), llm=FakeLLMClient(), jev=FakeJev(), **kw)
-# 仅在 A 阶段夹具模拟正式发布能力，真实客户端仍核对实例和个人分区。
-create = server.create_hub_app
-def test_app(**kw):
-    core = create(**kw)
-    route = next(r for r in core.routes if r.path == "/v1/hub/identity")
-    identity = route.dependant.call
-    async def published():
-        return {**await identity(), "capabilities": ["shared_memory"]}
-    route.dependant.call = published
-    return core
-server.create_hub_app = test_app
+    embed=FakeEmbedService(), llm=FakeLLMClient({"extract": extract}), jev=FakeJev(), **kw)
+
 app()
 """
 

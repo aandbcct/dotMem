@@ -34,6 +34,13 @@ _BASELINE_CHUNK = 200
 _UNION_FIELDS = ("supersedes", "superseded_by")
 
 
+def is_shared_store(path: Path) -> bool:
+    """只识别档案根或其固定存储目录，其他独立 SDK 路径不受影响。"""
+    return (path / "shared-memory.json").exists() or (
+        path.name.lower() == "store" and (path.parent / "shared-memory.json").exists()
+    )
+
+
 def pack_vector(vector: list[float]) -> str:
     """A vector as base64 little-endian float16: what the replication log carries.
 
@@ -391,6 +398,11 @@ class ChromaVectorStore(VectorStore):
             (self.origin, seq, kind, body),
         )
 
+    def _require_replica_store(self) -> None:
+        # 旧日志不包含档案的完整证据、关系和原件，不能拿它当整库复制。
+        if is_shared_store(self._lock_path.resolve().parent):
+            raise RuntimeError("共享档案不支持日志复制，请直连同一 Hub")
+
     def log_heads(self) -> dict[str, int]:
         """Per origin, the last sequence such that every entry up to it was received.
 
@@ -399,6 +411,7 @@ class ChromaVectorStore(VectorStore):
         After a compaction the log starts at ``log_base``: everything before it
         lives in the snapshot, so a head never goes below its base.
         """
+        self._require_replica_store()
         with self._guard():
             rows = self._journal.execute(
                 "SELECT origin, seq FROM log ORDER BY origin, seq"
@@ -477,6 +490,7 @@ class ChromaVectorStore(VectorStore):
         never comes back through an older entry; evidence edges travel with it,
         so a device built from it projects the same graph.
         """
+        self._require_replica_store()
         with self._guard():
             base = self.applied_heads()
             rows = self._all_rows()
@@ -502,6 +516,7 @@ class ChromaVectorStore(VectorStore):
 
     def mark_snapshot(self, epoch: int, base: dict[str, int]) -> None:
         """Record that the sync target's log now starts after ``base``."""
+        self._require_replica_store()
         with self._guard(), self._journal:
             self._set_meta("log_base", json.dumps(base))
             self._set_meta("snapshot_epoch", str(epoch))
@@ -518,6 +533,7 @@ class ChromaVectorStore(VectorStore):
         Retirement and version links merge the way replication merges them, so
         a store that already has everything ends up unchanged.
         """
+        self._require_replica_store()
         base = {name: int(seq) for name, seq in state["base"].items()}
         rows = _unpacked("nodes", state["nodes"])
         scopes: set[tuple[str, str, str]] = set()
@@ -693,6 +709,7 @@ class ChromaVectorStore(VectorStore):
         changes). Entries carry their data: plan payloads and node rows with
         embeddings, so a receiver needs no model call.
         """
+        self._require_replica_store()
         after = after or {}
         out: list[dict] = []
         with self._guard():
@@ -763,6 +780,7 @@ class ChromaVectorStore(VectorStore):
         origin) until that node arrives from another origin. Re-receiving an entry
         is a no-op, so pulls may overlap.
         """
+        self._require_replica_store()
         received = 0
         with self._guard():
             for entry in entries:

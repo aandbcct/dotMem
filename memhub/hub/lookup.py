@@ -97,6 +97,8 @@ def _expand(client, body, candidates):
     if names and not requested and not direct:
         # 同一身份描述必须自身命中，不能凭进度近邻倒推出唯一对象。
         embedding = hub_query.get()["embedding"]
+        terms = set(tokenize(query))
+        matches = {}
         for eid, label in names.items():
             basis = label["basis"]
             if basis not in candidates:
@@ -104,8 +106,12 @@ def _expand(client, body, candidates):
             node = nodes[basis]
             # 名称之外须由身份描述直接支撑。相同的向量不代表所有名称都在问题中。
             unique_description = sum(v["basis"] == basis for v in names.values()) == 1
-            if unique_description and (query in node.content.casefold() or
-                                       _cosine_score(embedding, node.embedding) >= 0.60):
+            score = _cosine_score(embedding, node.embedding)
+            if unique_description and (query in node.content.casefold() or score >= 0.60):
+                matches[eid] = terms.intersection(tokenize(node.content)), score
+        # 只剔除词项被另一描述完全覆盖且语义更弱的候选，保留并列与各有依据的比较对象。
+        for eid, (matched, score) in matches.items():
+            if not any(matched < other and score < similarity for other, similarity in matches.values()):
                 roots.append(eid)
     objects = [{"id": eid, "name": names[eid]["name"], "basis": names[eid]["basis"],
                 "snippet": nodes[names[eid]["basis"]].content}

@@ -19,7 +19,9 @@ import logging
 import re
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 from memhub.coding.preproc import (
@@ -34,6 +36,7 @@ from memhub.isolation import build_filter
 from memhub.locks import LockRegistry
 from memhub.registry import _UNSET, ComponentFactory
 from memhub.retrieval.reader import Reader
+from memhub.storage.vector_store import is_shared_store
 from memhub.sdk_models import (
     MemoryDecision,
     ChatMessage,
@@ -73,6 +76,10 @@ def strip_memory_injection(text: str, *, keep_private: bool = False) -> str:
 
 class MissingCredentialsError(RuntimeError):
     """Raised when MemoryClient is constructed without the required Jev / LLM / embedding providers."""
+
+
+# 仅在 Hub 持锁构造客户端的同步调用内设置，不向 SDK 暴露跳过目录保护的参数。
+_opening_hub_store: ContextVar[Path | None] = ContextVar("opening_hub_store", default=None)
 
 
 class MemoryClient:
@@ -117,6 +124,10 @@ class MemoryClient:
             settings = Settings(**overrides)
         elif overrides:
             settings = Settings.model_validate({**settings.model_dump(), **overrides})
+        # 先于工厂打开任何存储。共享库只允许持有实例锁的 Hub 从固定子目录接管。
+        store = Path(settings.storage_dir).expanduser().resolve()
+        if is_shared_store(store) and store != _opening_hub_store.get():
+            raise RuntimeError("共享档案由 Hub 独占，请通过 Hub 客户端访问")
         self.settings = settings
         self.mode = mode or settings.mode
 

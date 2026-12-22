@@ -8,7 +8,7 @@
 
 <p align="center">
   <b>Local-first Personal Memory Hub &amp; Python Memory SDK across 18 AI Tools</b><br />
-  Give Claude Code, Codex, Cursor, Agentica, OpenClaw, and 13 more tools one shared long-term memory that <b>evolves versions, distills coding fixes, and syncs via Git</b>.<br />
+  Give Claude Code, Codex, Cursor, Agentica, OpenClaw, and 13 more tools one shared long-term memory that <b>evolves versions, distills coding fixes, and serves multiple clients</b>.<br />
   <sub>100% Open-Source &amp; Local-First · Zero Account or Telemetry · #1 on LoCoMo, LongMemEval-S &amp; PersonaMem-v2 · −79.8% Stale Answers Online</sub>
 </p>
 
@@ -47,7 +47,7 @@ Project rules set in Cursor don't carry over to Claude Code or Codex. When your 
 |---|---|---|---|
 | **Memory model** | **Versioned memory**: new facts supersede stale claims with history preserved | Append-only tool observations; old and new claims accumulate | Generic chat CRUD without version chains or validity windows |
 | **Coding awareness** | **Distills reusable bug fixes + live project rules** with file/branch drift checks | Logs file reads, edits, and session summaries | Plain-text snippets unaware of coding traces or branches |
-| **Cold start & sync** | **`memhub scan` imports past chats across 18 tools**; serverless Git / cloud-folder sync | Captures sessions after install; cloud sync tied to official account | Custom ingestion scripts; sync requires hosted cloud or server |
+| **Cold start & sync** | **`memhub scan` imports past chats across 18 tools**; multiple clients share a single Hub | Captures sessions after install; cloud sync tied to official account | Custom ingestion scripts; sync requires hosted cloud or server |
 | **Privacy & evals** | **100% local-first, no account or telemetry**; #1 across 3 public benchmarks, **−79.8%** stale answers online | Installer prompts cloud trial & opt-out telemetry; no public memory eval | LoCoMo 69.61 (vs **80.84**) |
 
 ### Highlights
@@ -63,58 +63,49 @@ Project rules set in Cursor don't carry over to Claude Code or Codex. When your 
 
 ### 1. Connect your local AI tools
 
+Install from this checkout. Configure the extraction, embedding and Jev providers along with a new, dedicated `MEMHUB_HUB_DIR` before starting the Hub. On Windows use `.venv\Scripts\python.exe` and `.venv\Scripts\memhub.exe`.
+
 ```bash
-pip install "memhub[all]"
+.venv/bin/python -m pip install ".[api,cli,mcp]"
+.venv/bin/memhub serve --mode system1
+```
 
-# 1. Start the background local Core (auto-starts at login, binds 127.0.0.1 only)
-memhub install-service
+Activate the same environment in a second terminal with the same Hub directory.
 
-# 2. Auto-detect and connect AI tools installed on this machine
-memhub install-host
-# Or target one tool: memhub install-host claude-code / codex / cursor / agentica / ...
-# Turn off overlapping built-in host memory: memhub install-host --exclusive
-
-# 3. (Optional) Import existing local session history
-memhub scan --source all
-
-# 4. Search from CLI or manage memories visually in your browser
-memhub recall "what technical decisions did we make"
-memhub ui                          # Opens http://127.0.0.1:8765/ui
+```bash
+memhub install-host codex
+memhub remember "The pilot starts Friday"
+memhub recall "pilot schedule"
+memhub ui
 ```
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/shibing624/memhub/main/docs/public/ui-mem.png" width="840" alt="memhub ui browser dashboard" />
 </p>
 
-Once connected, `memhub` runs invisibly: completed turns are distilled asynchronously in the background, and relevant project conventions, user preferences, and verified fixes are injected before each prompt (agents can also query/update via MCP).
+Supported hosts submit completed turns asynchronously. Prompt hooks register the current turn and the model can request memories through Hub MCP. Wait for the final receipt to confirm a write.
 
 <details>
 <summary>Supported 18 AI tools &amp; integration matrix</summary>
 
-| Host Tools | Prompt Recall | Auto Capture | MCP Tools | History Import (`scan`) |
-|---|:---:|:---:|:---:|:---:|
-| **Claude Code** / **Codex** / **Cursor** / **Agentica** | ✅ | ✅ | ✅ | ✅ |
-| **OpenCode** / **CodeBuddy** / **WorkBuddy** / **Kimi Code** | ✅ | ✅ | ✅ | ✅ |
-| **ZCode** / **Qoder** / **GitHub Copilot** / **AWS Kiro** | ✅ | ✅ | ✅ | ✅ |
-| **Trae** | ✅ | ✅ | ✅ | — |
-| **Kimi CLI** | MCP + Skill | ✅ | ✅ | ✅ |
-| **DeepSeek Harness** | MCP + Skill | `scan`, or `hub_capture_dsh` | ✅ | ✅ |
-| **Hermes** / **Cline** / **Pi** | MCP + Skill | `scan` | ✅ | ✅ |
-| **OpenClaw** | Skill + CLI | `scan` | — | ✅ |
+| Host Tools | Auto Capture | MCP Tools | History Import (`scan`) |
+|---|:---:|:---:|:---:|
+| **Claude Code** / **Codex** / **Cursor** / **Agentica** | ✅ | ✅ | ✅ |
+| **OpenCode** / **CodeBuddy** / **WorkBuddy** / **Kimi Code** | ✅ | ✅ | ✅ |
+| **ZCode** / **Qoder** / **GitHub Copilot** / **AWS Kiro** | ✅ | ✅ | ✅ |
+| **Trae** | ✅ | ✅ | — |
+| **Kimi CLI** | ✅ | ✅ | ✅ |
+| **DeepSeek Harness** | `scan`, or `hub_capture_dsh` | ✅ | ✅ |
+| **Hermes** / **Cline** / **Pi** | `scan` | ✅ | ✅ |
+| **OpenClaw** | `scan` | — | ✅ |
 
 </details>
 
-### 2. Sync across machines (zero server, zero re-embedding)
+### 2. Share one Hub across devices
 
-Every machine keeps a full local index for offline recall; devices exchange compressed change logs with zero LLM or embedding calls on the receiving machine:
+Configure trusted clients with `MEMHUB_HUB_URL`, `MEMHUB_HUB_API_KEY` and `MEMHUB_HUB_INSTANCE_ID` together. The old replication commands are disabled. Local clients discover the running Hub through its directory. Standalone SDK and `memhub-mcp` installations require separate storage.
 
-```bash
-memhub connect git git@github.com:you/my-memory.git                          # Recommended: private Git repo
-memhub connect dir "~/Library/Mobile Documents/com~apple~CloudDocs/memhub"   # Or: iCloud / Dropbox / Syncthing folder
-memhub connect ssh user@your-server                                          # Or: your own SSH server
-```
-
-See [Cross-Tool Memory Hub](https://github.com/shibing624/memhub/blob/main/docs/memhub.md) and [Multi-Device Sync](https://github.com/shibing624/memhub/blob/main/docs/memhub-server.md).
+Build with `docker build -t dotmem-hub:local .`. Use a private network, a dedicated empty volume at `/data`, a unique `MEMHUB_HUB_INSTANCE_ID` and a fixed `MEMHUB_HUB_SERVER_API_KEY`. Keep model credentials on the server. See the [deployment guide](docs/memhub-server.md) for full configuration and recovery.
 
 ---
 
@@ -178,7 +169,7 @@ embed_api_key: ""  # Embedding model key (supports custom embed_base_url)
 
 - [x] Dual-system layered memory + write-adjudicated version evolution
 - [x] Cross-tool Memory Hub across 18 AI tools, history import & `memhub ui` dashboard
-- [x] Serverless multi-device sync (private Git / cloud folder / SSH)
+- [x] Direct access to one Hub from multiple clients
 - [x] Coding procedure distillation, pinned project rules & file drift checks
 - [x] #1 on LoCoMo / LongMemEval-S / PersonaMem-v2 & production A/B validation & 5/5 real CLI host eval
 - [ ] Hosted HTTP MCP for stateless remote agents
@@ -212,7 +203,7 @@ Full documentation: **[https://shibing624.github.io/memhub](https://shibing624.g
 
 | User & Developer Guides | Architecture & Design Deep Dives |
 |---|---|
-| [Cross-Tool Memory Hub](https://github.com/shibing624/memhub/blob/main/docs/memhub.md) · [Multi-Device Sync](https://github.com/shibing624/memhub/blob/main/docs/memhub-server.md) | [System Architecture](https://github.com/shibing624/memhub/blob/main/docs/architecture.md) |
+| [Cross-Tool Memory Hub](docs/memhub.md) · [Multi-client access](docs/memhub-server.md) | [System Architecture](https://github.com/shibing624/memhub/blob/main/docs/architecture.md) |
 | [Installation & Config](https://github.com/shibing624/memhub/blob/main/docs/getting-started/installation.md) · [SDK Quickstart](https://github.com/shibing624/memhub/blob/main/docs/getting-started/quickstart.md) | [Four-Layer Cognitive Memory](https://github.com/shibing624/memhub/blob/main/docs/memory_layers.md) |
 | [Framework Integrations](https://github.com/shibing624/memhub/blob/main/docs/integrations.md) · [MCP & REST API](https://github.com/shibing624/memhub/blob/main/docs/mcp_integration.md) | [JEV Write Adjudication & Version Chains](https://github.com/shibing624/memhub/blob/main/docs/jev-memory-design.md) |
 | [Benchmarks & Paper Experiments](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md) · [CLI Host Evaluation](https://github.com/shibing624/memhub/blob/main/docs/host-eval.md) | [Technical Paper PDF (arXiv pending)](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf) · [Runnable Examples](https://github.com/shibing624/memhub/blob/main/examples/README.md) |

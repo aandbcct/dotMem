@@ -16,11 +16,8 @@ from typer.testing import CliRunner
 from memhub import MemoryClient
 from memhub.cli import main as cli_main
 from memhub.config import Settings
-from memhub.hub import HubClient
-from memhub.hub.config import SyncConfig, load_sync_config
 from memhub.hub.server import create_hub_app
 from memhub.hub.sync import (
-    CoreBackend,
     DirBackend,
     GitBackend,
     SyncError,
@@ -351,190 +348,39 @@ def test_ssh_backend_sends_one_command_per_call():
         failed("GET", "/v1/hub/log/heads", None)
 
 
-# --- Cores ------------------------------------------------------------------------
+# 原独立存储继续验证日志复制。共享档案只允许多端直连，双端交接见 test_shared_clients。
+async def test_shared_hub_rejects_replication(tmp_path, fake_embed, fake_llm, fake_jev):
+    core = MemoryClient(storage_dir=str(tmp_path / "store"), mode="system1",
+                        embed=fake_embed, llm=fake_llm, jev=fake_jev)
+    app = create_hub_app(api_key="secret", hub_dir=tmp_path, client=core)
+    try:
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://core/v1/hub/",
+            headers={"Authorization": "Bearer secret"},
+        ) as http:
+            assert (await http.get("log/heads")).status_code == 410
+            for path in ("log/import", "log/export", "sync", "sync/reload"):
+                assert (await http.post(path, json={})).status_code == 410
+            assert (await http.get("status")).json()["sync"] is None
+            vector = core.factory.vector
+            for op in (vector.export_log, lambda: vector.import_log([]),
+                       lambda: vector.snapshot_state(1), lambda: vector.adopt_snapshot({})):
+                with pytest.raises(RuntimeError, match="日志复制"):
+                    op()
+    finally:
+        await core.aclose()
 
 
-def _client(root: Path, fake_embed, fake_llm, fake_jev, mode="system1") -> MemoryClient:
-    return MemoryClient(
-        settings=Settings(storage_dir=str(root / "store"), mode=mode),
-        embed=fake_embed, llm=fake_llm, jev=fake_jev,
-    )
-
-
-def _core_backend(app) -> CoreBackend:
-    """A CoreBackend that calls ``app`` in-process (the async app on its own loop)."""
-    loop = asyncio.get_running_loop()
-
-    def call(method, path, body):
-        async def go():
-            transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(transport=transport, base_url="http://core") as http:
-                response = await http.request(
-                    method, path, json=body, headers={"Authorization": "Bearer server"}
-                )
-                response.raise_for_status()
-                return response.json()
-
-        return asyncio.run_coroutine_threadsafe(go(), loop).result()
-
-    return CoreBackend(call)
-
-
-async def _drain(app) -> None:
-    while app.state.queue.counts().get("pending", 0) or app.state.queue.counts().get("running", 0):
-        await asyncio.sleep(0.01)
-
-
-async def test_laptop_recalls_locally_what_the_desktop_wrote_through_a_server(
-    tmp_path, fake_embed, fake_llm, fake_jev
-):
-    """Desktop and laptop sync through a server Core; recall never leaves the laptop."""
-    server_client = _client(tmp_path / "server", fake_embed, fake_llm, fake_jev)
-    server = create_hub_app(api_key="server", hub_dir=tmp_path / "server", client=server_client)
-    async with server.router.lifespan_context(server):
-        devices = []
-        for name in ("desktop", "laptop"):
-            client = _client(tmp_path / name, fake_embed, fake_llm, fake_jev)
-            app = create_hub_app(
-                api_key="secret", hub_dir=tmp_path / name, client=client,
-                sync=SyncConfig(kind="http", target="https://server"),
-                sync_backend=_core_backend(server), sync_interval_seconds=3600,
-            )
-            devices.append((app, client))
-        (desktop, _), (laptop, laptop_client) = devices
-        async with desktop.router.lifespan_context(desktop), \
-                laptop.router.lifespan_context(laptop):
-            dt = HubClient(base_url="http://d", api_key="secret",
-                           transport=httpx.ASGITransport(app=desktop))
-            lt = HubClient(base_url="http://l", api_key="secret",
-                           transport=httpx.ASGITransport(app=laptop))
-            job = await dt.write(
-                messages=[{"role": "user", "content": "我偏好 PyTorch"},
-                          {"role": "assistant", "content": "记住了"}],
-                session_id="codex:s1", request_id="r1", wait=True,
-            )
-            assert job["status"] == "done"
-            pushed = await dt.sync()
-            assert pushed["pushed"] >= 2
-            pulled = await lt.sync()
-            assert pulled["pending"] == 0 and pulled["applied"] == pushed["pushed"]
-            assert (await lt.status())["sync"]["digests_here"] is False
-
-            # The server is gone: recall is answered from the laptop's own store.
-            async def unreachable():
-                raise AssertionError("recall must not wait for the network")
-
-            laptop.state.syncer.run_once = unreachable
-            recall = await lt.recall(query="PyTorch")
-            assert any("PyTorch" in m["content"] for g in recall["memories"].values() for m in g)
-            assert await asyncio.to_thread(laptop_client.factory.vector.log_heads)
-            await dt.aclose()
-            await lt.aclose()
-    await server_client.aclose()
-
-
-async def test_only_the_digester_queues_received_facts(tmp_path, fake_embed, fake_llm, fake_jev):
-    folder = tmp_path / "cloud"
-    cores = []
-    for name in ("first", "second"):
-        client = _client(tmp_path / name, fake_embed, fake_llm, fake_jev, mode="dual")
-        app = create_hub_app(api_key="k", hub_dir=tmp_path / name, client=client,
-                             settings=client.settings, digest_min_hours=0,
-                             sync=SyncConfig(kind="dir", target=str(folder)),
-                             sync_interval_seconds=3600)
-        cores.append((app, client))
-    (first, fc), (second, sc) = cores
-    async with first.router.lifespan_context(first), second.router.lifespan_context(second):
-        await first.state.syncer.run_once()
-        await second.state.syncer.run_once()
-        assert first.state.syncer.digests_here() and not second.state.syncer.digests_here()
-        sc.factory.vector.upsert([MemoryNode(
-            content="fact", layer=Layer.L1_FACT, app_id="default", user_id="default",
-            embedding=fake_embed.embed_sync("fact"), node_id="n")])
-        await second.state.syncer.run_once()
-        await first.state.syncer.run_once()
-        assert fc.factory.vector.get("n") is not None
-        assert fc.factory.cache.list_pending_s2_scopes()
-        assert sc.factory.cache.list_pending_s2_scopes() == []
-    await fc.aclose()
-    await sc.aclose()
-
-
-def test_connect_disconnect_and_status_without_a_running_core(tmp_path):
-    hub = tmp_path / "hub"
-    sync_dir = tmp_path / "iCloud" / "memhub"
-    result = runner.invoke(cli_main.app, ["connect", "dir", str(sync_dir),
-                                          "--hub-dir", str(hub)])
-    assert result.exit_code == 0, result.output
-    out = json.loads(result.output)
-    assert out["sync"]["kind"] == "dir" and sync_dir.is_dir()
-    assert "not running" in out["first_sync"]
-    assert load_sync_config(hub) == SyncConfig(kind="dir", target=str(sync_dir.resolve()))
-    assert oct((hub / "hub.json").stat().st_mode & 0o777) == "0o600"
-
-    missing = runner.invoke(cli_main.app, ["connect", "http", "https://x",
-                                           "--hub-dir", str(hub)])
-    assert missing.exit_code != 0 and "connect http needs" in missing.output
-    assert load_sync_config(hub).kind == "dir"
-
-    done = runner.invoke(cli_main.app, ["disconnect", "--hub-dir", str(hub)])
-    done_out = json.loads(done.output)
-    assert done_out["sync_enabled"] is False
-    assert done_out["removed_sync"]["kind"] == "dir"
-    assert done_out["message"] == "sync disconnected"
-    assert load_sync_config(hub) is None
-
-    again = runner.invoke(cli_main.app, ["disconnect", "--hub-dir", str(hub)])
-    again_out = json.loads(again.output)
-    assert again_out["sync_enabled"] is False
-    assert again_out["removed_sync"] is None
-    assert "already disconnected" in again_out["message"]
-
-
-def test_relay_only_forwards_the_log_api(tmp_path):
-    result = runner.invoke(cli_main.app, ["relay", "POST", "/v1/hub/writes",
-                                          "--hub-dir", str(tmp_path)], input="{}")
-    assert result.exit_code != 0 and "/v1/hub/log/" in result.output
-
-
-async def test_auto_digest_runs_only_on_the_digesting_device(
-    tmp_path, fake_embed, fake_llm, fake_jev
-):
-    folder = tmp_path / "cloud"
-    cores = []
-    for name in ("first", "second"):
-        client = _client(tmp_path / name, fake_embed, fake_llm, fake_jev, mode="dual")
-        calls: list[int] = []
-
-        async def digest(calls=calls):
-            calls.append(1)
-            return SimpleNamespace(processed=0)
-
-        client.digest = digest
-        app = create_hub_app(api_key="k", hub_dir=tmp_path / name, client=client,
-                             settings=client.settings,
-                             sync=SyncConfig(kind="dir", target=str(folder)),
-                             sync_interval_seconds=3600)
-        cores.append((app, client, calls))
-    (first, fc, first_calls), (second, sc, second_calls) = cores
-    async with first.router.lifespan_context(first), second.router.lifespan_context(second):
-        await first.state.syncer.run_once()
-        await second.state.syncer.run_once()
-        for app, client in ((first, fc), (second, sc)):
-            client.factory.cache.enqueue_s2_task(user_id="default", app_id="default", agent_id="")
-            app.state.queue._idle_seconds = 0.01
-            app.state.queue.wake()
-        for _ in range(200):
-            if first_calls:
-                break
-            await asyncio.sleep(0.01)
-        await asyncio.sleep(0.05)
-        assert first_calls and not second_calls
-    await fc.aclose()
-    await sc.aclose()
-
-
-# --- size control: packed vectors and snapshots -----------------------------------
+@pytest.mark.parametrize("args", [
+    ["sync"], ["sync", "--compact"], ["connect", "dir", "target"],
+    ["relay", "POST", "/v1/hub/log/import"], ["disconnect"],
+])
+def test_replication_commands_do_not_contact_targets(tmp_path, args, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli_main.app, [*args, "--hub-dir", str(tmp_path)])
+    assert result.exit_code != 0 and "日志复制" in result.output
+    assert not (tmp_path / "hub.json").exists()
+    assert not (tmp_path / "target").exists()
 
 
 def test_vectors_travel_as_float16_and_keep_their_direction(tmp_path):
