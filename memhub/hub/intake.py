@@ -90,6 +90,7 @@ _ACTION_FIELDS = {
     "resume": {"target", "expected_use"},
     "outdated": {"target", "expected_use"},
     "archive": {"target", "expected_use"},
+    "tag": {"target", "before", "after"},
     "relink": {"target", "before", "after"},
     "archive_project": {"object_id"},
 }
@@ -123,11 +124,27 @@ class HubWriteRequest(BaseModel):
     replacement: Id | None = None
     expected_use: Use | None = None
     object_id: Id | None = None
-    before: _Relation | None = None
-    after: _Relation | None = None
+    before: _Relation | list[str] | None = None
+    after: _Relation | list[str] | None = None
+    file_version: Id | None = None
+    page: Annotated[StrictInt, Field(ge=1)] | None = None
+    excerpt: Id | None = None
 
     @model_validator(mode="after")
     def check_write(self):
+        if self.mode in ("extract_file", "attach"):
+            allowed = {"mode", "request_id", "wait", "raw_only", "file_version", "page", "span"}
+            if self.mode == "attach":
+                allowed.update(("target", "excerpt"))
+                if not self.target:
+                    raise ValueError("attach requires a fixed target")
+            if self.model_fields_set - allowed or self.raw_only or not self.file_version:
+                raise ValueError("invalid file operation")
+            if self.span and not 0 <= self.span[0] < self.span[1]:
+                raise ValueError("invalid file span")
+            return self
+        if self.model_fields_set & {"file_version", "page", "excerpt"}:
+            raise ValueError("unexpected file parameters")
         if "mode" in self.model_fields_set and self.mode is None:
             raise ValueError("invalid write mode")
         if self.content and self.messages:
@@ -144,7 +161,15 @@ class HubWriteRequest(BaseModel):
             getattr(self, name) is None for name in provided - {"before", "after"}
         ):
             raise ValueError("invalid parameters for write mode")
+        if mode == "tag":
+            for tags in (self.before, self.after):
+                if not isinstance(tags, list) or any(
+                    not t or t != t.strip() or not t.isprintable() for t in tags
+                ):
+                    raise ValueError("tag requires two arrays of nonempty printable labels")
         if mode == "relink":
+            if isinstance(self.before, list) or isinstance(self.after, list):
+                raise ValueError("relink requires relation objects")
             edges = [edge for edge in (self.before, self.after) if edge]
             if not edges or any(edge.basis != self.target for edge in edges):
                 raise ValueError("relink requires a relation supported by target")

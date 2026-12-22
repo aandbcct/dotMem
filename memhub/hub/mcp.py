@@ -379,6 +379,26 @@ def build_hub_mcp(
         observe(locator, [{"id": item["memory_id"], "use": item.get("use", "normal")}])
         return {"ok": True, "memory": _memory_view(item)}
 
+    @mcp.tool(description="按名称或内容检索可见原件，返回固定文件版和定位。取原件由本人在页面或 CLI 选择。" + _SCOPE_NOTE)
+    async def file_search(ctx: Context, query: str, limit: int = 10, cursor: str | None = None,
+                          workspace: str | None = None) -> dict:
+        if await excluded(workspace, ctx):
+            return {"ok": False, "skipped": "excluded"}
+        async with core() as hub:
+            return await _call(hub.files(query, limit=cap(limit, LIST_MAX_ROWS), cursor=cursor))
+
+    @mcp.tool(description="按固定文件版回查资料信息和所支持的记忆。passages=true 时按页、码点区间或关键词取摘录。" + _SCOPE_NOTE)
+    async def file_get(ctx: Context, file_version: str, passages: bool = False,
+                       page: int | None = None, span: tuple[int, int] | None = None,
+                       query: str = "", cursor: str | None = None, workspace: str | None = None) -> dict:
+        if await excluded(workspace, ctx):
+            return {"ok": False, "skipped": "excluded"}
+        if not file_version.strip() or file_version in (".", "..") or "/" in file_version:
+            return {"ok": False, "error": "请提供固定文件版本号"}
+        async with core() as hub:
+            return await _call(hub.file(file_version, passages=passages or bool(page or span or query),
+                                        page=page, span=span, query=query, cursor=cursor))
+
     @mcp.tool(
         description=(
             "列出当前生效的记忆条目及其 id，用于「改掉 / 撤销 / 更新 / 忘掉 / 删掉」"

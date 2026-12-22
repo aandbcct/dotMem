@@ -163,6 +163,8 @@ async def test_tools_cover_the_full_memory_lifecycle() -> None:
         "memory_delete",
         "conversation_search",
         "memory_status",
+        "file_search",
+        "file_get",
     }
     assert "pending" in tools["memory_add"].description
     assert "procedure-index" in tools["memory_get"].description
@@ -200,6 +202,8 @@ async def test_excluded_workspace_tools_never_contact_core(tmp_path, monkeypatch
         ("memory_update", {"memory_id": "a1b2c3d4", "content": "don't change"}),
         ("memory_delete", {"memory_id": "a1b2c3d4"}),
         ("memory_status", {}),
+        ("file_search", {"query": "private"}),
+        ("file_get", {"file_version": "V"}),
     ):
         assert _payload(await server.call_tool(name, args | {"workspace": str(private)})) == {
             "ok": False, "skipped": "excluded",

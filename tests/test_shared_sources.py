@@ -216,6 +216,9 @@ async def test_denied_overlap_cannot_add_or_support(client, fake_llm):
     only, = result["changes"]
     assert client.factory.vector.get(only["memory_id"]).content == separate
     assert len(fake_llm.calls) == 1 and "denied_spans" in fake_llm.calls[0]["user"]
+    prompt = fake_llm.calls[0]["user"]
+    assert instruction not in prompt and "[user]: " + " " * len(instruction) + separate in prompt
+    assert "操作已拒绝。" in prompt
     assert (await process_write(client, dict(sample, request_id="scan")))["reused"]
     sample["messages"][0].pop("denied_spans")
     assert (await process_write(client, dict(sample, request_id="changed")))["outcome"] == "conflict"

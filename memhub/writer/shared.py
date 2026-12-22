@@ -140,7 +140,7 @@ async def _process(client, scope, payload):
     span = list(payload.get("span") or [0, len(raws[0].content)]) if raws else None
     operation = [scope, mode, ids, span, payload.get("target"), payload.get("replacement"),
                  payload.get("expected_use"), payload["request_id"] if legacy else None]
-    if mode in ("archive_project", "relink"):
+    if mode in ("archive_project", "relink", "tag"):
         operation.extend([payload.get("object_id"), payload.get("before"), payload.get("after")])
     key = "hub:" + hashlib.sha256(json.dumps(operation, sort_keys=True).encode()).hexdigest()
     if mode == "auto" and payload.get("raw_only"):
@@ -218,9 +218,14 @@ def _edit(vector, target, replacement, payload, shared, raws, nodes, archives):
     use = next((k for k in ("archived", "outdated", "quiet") if custom.get(k)), "normal")
     restoring = mode == "resume" and use == "archived"
     if (not restoring and (not target.is_latest or use == "archived")) or (
-        mode not in ("correct", "relink") and payload["expected_use"] != use
+        mode not in ("correct", "relink", "tag") and payload["expected_use"] != use
     ):
         return []
+    if mode == "tag":
+        if not active(target) or set(target.tags) != set(payload["before"]):
+            return []
+        shared["tags"] = sorted(set(payload["after"]))
+        return [target]
     if mode == "relink":
         return [target] if active(target) and _relink(vector, target, payload, shared) else []
     if mode == "correct" or restoring:
@@ -234,6 +239,7 @@ def _edit(vector, target, replacement, payload, shared, raws, nodes, archives):
         if custom.get("quiet"):
             replacement.custom["quiet"] = True
         replacement.custom.update(fact_id=_fact(target), source_ids=shared["source_ids"], mood="reported")
+        replacement.tags = list(target.tags)
         replacement.memory_at = raws[0].memory_at if raws else None
         replacement.valid_from = replacement.valid_until = None
         if raws:

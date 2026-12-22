@@ -106,6 +106,7 @@ def items(vector, nodes, purpose, *, detail=False):
         return []
     mids = [n.node_id for n in nodes]
     evidence = vector.evidence_for(mids)
+    files = vector.file_evidence(mids)
     edges = vector.relations(versions=mids, history=purpose == "history") if detail else []
     scope = (nodes[0].app_id, nodes[0].user_id, nodes[0].agent_id)
     valid, labels, _ = relations(vector, edges, purpose, mids, scope=scope) if edges else ([], {}, {})
@@ -134,13 +135,15 @@ def items(vector, nodes, purpose, *, detail=False):
             if key in custom:
                 row[key] = custom[key]
         edges = [edge for edge in evidence[node.node_id] if edge["source_id"] in ids]
+        edges.extend(files.get(node.node_id, []))
         if edges:
             row["evidence"] = edges
         if detail:
             row["relations"] = [e for e in valid if node.node_id in [e["basis"], *endpoints(e, "version")]]
             attach_entities(row, row["relations"])
             for role in row.get("entities", []):
-                role["type"] = labels[role["id"]]["type"]
+                label = labels[role["id"]]
+                role.update(type=label["type"], name=label["name"])
         rows.append(row)
     return rows
 

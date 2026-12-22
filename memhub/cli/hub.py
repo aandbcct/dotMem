@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import platform
+import re
 import subprocess
 import sys
 import time
@@ -51,6 +52,7 @@ from memhub.hub.config import (
     save_sync_config,
 )
 from memhub.hub.redact import sanitize_text
+from memhub.hub.sources import in_wiki_directory
 from memhub.hub.sources import SOURCES, TRANSCRIPT_HOSTS, locate_transcript, register_prompt, scan_file, scan_sources
 from memhub.retrieval.formatter import (
     covered_texts_by_source,
@@ -435,13 +437,20 @@ def hub_status(hub_dir: str | None = HubDir) -> None:
 
 @hub_app.command("ui")
 def hub_ui(
+    target: str = typer.Option("", "--target", help="打开 Wiki 中指定的固定引用"),
     no_open: bool = typer.Option(False, "--no-open", help="只打印地址，不打开浏览器"),
     hub_dir: str | None = HubDir,
 ) -> None:
     """在浏览器里按项目查看、搜索、编辑、删除记忆（页面由本机 Core 提供）。"""
     cfg = resolve_hub_config(hub_dir)
     # The token rides in the fragment: it never reaches a server log or a referer.
-    fragment = urlencode({"token": cfg.api_key, "instance_id": cfg.instance_id, "app_id": cfg.app_id})
+    params = {"token": cfg.api_key, "instance_id": cfg.instance_id, "app_id": cfg.app_id}
+    if target:
+        if not re.fullmatch(r"(memory|source|file)=[A-Za-z0-9_-]+", target):
+            raise typer.BadParameter("请使用 Wiki 页内的 memory、source 或 file 引用")
+        key, value = target.split("=")
+        params[key] = value
+    fragment = urlencode(params)
     url = f"{cfg.base_url}/ui#{fragment}"
     typer.echo(f"{cfg.base_url}/ui")
     if not no_open:
@@ -1377,6 +1386,94 @@ def _personal_write(hub_dir: str | None, mode: str, content: str, retry: str, **
                 raise typer.Exit(1) from exc
 
     _echo(asyncio.run(submit()))
+
+
+@hub_app.command("files")
+def hub_files(
+    query: str = "", purpose: str = "auto", cursor: str | None = None,
+    limit: int = 20, hub_dir: str | None = HubDir,
+) -> None:
+    """按名称、标签、专题或可见正文查找原件。"""
+    if _excluded_at_cwd(hub_dir):
+        _echo({"skipped": "excluded"})
+        return
+
+    async def run():
+        async with make_client(hub_dir) as client:
+            return await client.files(query, purpose=purpose, cursor=cursor, limit=limit)
+
+    _echo(asyncio.run(run()))
+
+
+@hub_app.command("file-get")
+def hub_file_get(
+    file_version: str, purpose: str = "auto", passages: bool = False,
+    page: int | None = None, span: tuple[int, int] | None = None, query: str = "",
+    cursor: str | None = None, output: Path | None = None, hub_dir: str | None = HubDir,
+) -> None:
+    """查看文件版及关联，按页段取摘录，或用 --output 明确选择原件保存位置。"""
+    if _excluded_at_cwd(hub_dir):
+        _echo({"skipped": "excluded"})
+        return
+    passages = passages or page is not None or bool(span or query or cursor)
+    if output and passages:
+        raise typer.BadParameter("获取片段时不能下载整份原件")
+
+    async def run():
+        async with make_client(hub_dir) as client:
+            if output:
+                data = await client.file_content(file_version, purpose=purpose)
+                with output.open("xb") as stream:
+                    stream.write(data)
+                return {"path": str(output), "size": len(data)}
+            return await client.file(file_version, purpose=purpose, passages=passages, page=page,
+                                     span=span, query=query, cursor=cursor)
+
+    _echo(asyncio.run(run()))
+
+
+@hub_app.command("file-add")
+def hub_file_add(
+    path: Path = typer.Argument(..., exists=True, dir_okay=False),
+    file_id: str | None = None, expected_version: str | None = None,
+    tags: str = "", topic: str = "", request_id: str | None = None,
+    hub_dir: str | None = HubDir,
+) -> None:
+    """上传指定原件。改版须同时指定 --file-id 和 --expected-version。"""
+    if in_wiki_directory(path) or _excluded_at_cwd(hub_dir, str(path.resolve().parent)):
+        _echo({"skipped": "excluded"})
+        return
+    rid = request_id or uuid.uuid4().hex
+
+    async def run():
+        async with make_client(hub_dir) as client:
+            return await client.upload_file(path, request_id=rid, file_id=file_id,
+                                            expected_version=expected_version, tags=tags, topic=topic)
+
+    typer.echo(f"回执查询号 {rid}", err=True)
+    _echo(asyncio.run(run()))
+
+
+@hub_app.command("file-extract")
+def hub_file_extract(
+    file_version: str, page: int | None = None, span: tuple[int, int] | None = None,
+    attach_to: str | None = None, excerpt: str | None = None,
+    request_id: str | None = None, hub_dir: str | None = HubDir,
+) -> None:
+    """提取可读材料，指定 --attach-to 所见记忆版本时仅补证。"""
+    if _excluded_at_cwd(hub_dir):
+        _echo({"skipped": "excluded"})
+        return
+    rid = request_id or uuid.uuid4().hex
+    params = dict(file_version=file_version, page=page, span=span, target=attach_to, excerpt=excerpt)
+
+    async def run():
+        async with make_client(hub_dir) as client:
+            return await client.write(request_id=rid, mode="attach" if attach_to else "extract_file",
+                                      wait=True, **{k: v for k, v in params.items() if v is not None})
+
+    typer.echo(f"回执查询号 {rid}", err=True)
+    _echo(asyncio.run(run()))
 
 
 @hub_app.command("write-status")

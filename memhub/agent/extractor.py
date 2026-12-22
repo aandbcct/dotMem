@@ -211,6 +211,20 @@ class Extractor:
                 "明确改名才给 previous_name；代称明确对应 context.objects 才给 object_id。"
                 "有向关系逐边列在 links 数组，from 和 to 均为本项实体原名，relation 逐字取原文谓语。"
                 "上下文、消息头和引用不作独立证据。"
+                "以下是一份独立的格式示例，不可当作当前证据。"
+                "示例本人消息 1：白帆是我做的航海日志。消息 2：白帆海图已绘完，白帆航线仍在校对。"
+                "消息 3：林圆维护测深仪。消息 4：我还在考虑学潜水。\n"
+                '{"facts":[{"message":1,"quote":"白帆是我做的航海日志。","content":"白帆是用户制作的航海日志。",'
+                '"type":"fact","mood":"reported","entities":[{"name":"白帆","type":"project","role":"subject","identity":true}]},'
+                '{"message":2,"quote":"白帆海图已绘完","content":"白帆海图已绘完。","type":"progress","mood":"reported",'
+                '"entities":[{"name":"白帆","type":"project","role":"project"}]},'
+                '{"message":2,"quote":"白帆航线仍在校对","content":"白帆航线仍在校对。","type":"progress","mood":"reported",'
+                '"entities":[{"name":"白帆","type":"project","role":"project"}]},'
+                '{"message":3,"quote":"林圆维护测深仪。","content":"林圆维护测深仪。","type":"fact","mood":"reported",'
+                '"entities":[{"name":"林圆","type":"person","role":"subject"},{"name":"测深仪","type":"device","role":"mention"}],'
+                '"links":[{"from":"林圆","relation":"维护","to":"测深仪"}]}],"identity":[],'
+                '"intentions":[{"message":4,"quote":"我还在考虑学潜水。","content":"用户仍在考虑学潜水。",'
+                '"type":"fact","mood":"possible"}]}\n只提取下面真实消息有依据的项，不为凑齐样例补写内容。'
             )
             if shared_mode == "auto":
                 system += (

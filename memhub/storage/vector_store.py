@@ -269,6 +269,11 @@ class ChromaVectorStore(VectorStore):
                 PRIMARY KEY(memory_id, source_id, start, stop)
             );
             CREATE INDEX IF NOT EXISTS claims_by_source ON source_claims(source_id);
+            CREATE TABLE IF NOT EXISTS file_versions (
+                version TEXT PRIMARY KEY, file_id TEXT NOT NULL, metadata TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS by_file ON file_versions(file_id);
+            CREATE TABLE IF NOT EXISTS topics (id TEXT PRIMARY KEY, settings TEXT NOT NULL);
         """)
         self._journal.executescript(relations.SCHEMA)
         indexed = self._journal.execute(
@@ -1364,12 +1369,30 @@ class ChromaVectorStore(VectorStore):
                 "SELECT memory_id FROM fact_versions WHERE fact_id=? ORDER BY rowid", (fact_id,)
             )]
 
+    def file_evidence(self, memory_ids: list[str]) -> dict[str, list[dict]]:
+        # 文件页与消息共用证据表和提交计划，-1 表示整件，0 表示纯文本。
+        result = {mid: [] for mid in memory_ids}
+        with self._guard():
+            for mid, sid, start, stop in self._journal.execute(
+                "SELECT memory_id,source_id,start,stop FROM source_claims "
+                "WHERE supports=1 AND source_id GLOB 'file:*' AND memory_id IN "
+                "(SELECT value FROM json_each(?)) ORDER BY rowid", (json.dumps(memory_ids),)
+            ):
+                _, version, page = sid.split(":")
+                ref = {"file_version": version}
+                if int(page) > 0:
+                    ref["page"] = int(page)
+                if start >= 0:
+                    ref["span"] = [start, stop]
+                result[mid].append(ref)
+        return result
+
     def evidence_for(self, memory_ids: list[str]) -> dict[str, list[dict]]:
         result = {mid: [] for mid in memory_ids}
         with self._guard():
             for mid, sid, start, stop in self._journal.execute(
                 "SELECT memory_id,source_id,start,stop FROM source_claims "
-                "WHERE supports=1 AND memory_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
+                "WHERE supports=1 AND source_id NOT GLOB 'file:*' AND memory_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
                 (json.dumps(memory_ids),),
             ):
                 result[mid].append({"source_id": sid, "span": [start, stop]})
@@ -1597,6 +1620,8 @@ class ChromaVectorStore(VectorStore):
                     custom=json.dumps({**(old.custom or {}), "archived": True}),
                 )
                 consumed.add(nid)
+            if "tags" in changes:
+                patch_of(changes["target"])["tags"] = _LIST_SEP.join(changes["tags"])
             if changes.get("usage"):
                 nid = changes["target"]
                 patch = patch_of(nid)

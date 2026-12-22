@@ -541,6 +541,8 @@ def create_hub_app(
             app.state.configure_sync = configure_sync
 
             async def process(payload: dict[str, Any]) -> dict[str, Any]:
+                if payload.get("mode") in ("store_file", "extract_file", "attach"):
+                    return await process_file(core_client, root, payload)
                 if payload.get("mode"):
                     from memhub.writer.shared import process_write
                     if payload["mode"] == "auto" and not (payload.get("source") or payload.get("raw_ids")):
@@ -623,11 +625,20 @@ def create_hub_app(
                         syncer.kick()
 
             auto_digest = core_client.settings.mode == "dual" and digest_min_hours > 0
+
+            async def on_idle() -> None:
+                try:
+                    if auto_digest:
+                        await digest()
+                finally:
+                    # 原归纳失败也不能阻止撤下已失效的专题。
+                    await publish_topics(app, root, recall_payload)
+
             queue = HubWriteQueue(
                 root / "hub.db",
                 process,
                 retry_base_seconds=queue_retry_seconds,
-                on_idle=digest if auto_digest else None,
+                on_idle=on_idle if auto_digest or os.getenv("MEMHUB_WIKI_DIR") else None,
                 idle_seconds=0,
                 job_timeout_seconds=core_client.settings.write_job_timeout_seconds,
             )
@@ -706,9 +717,14 @@ def create_hub_app(
             },
         }
 
+    from memhub.hub.files import install_file_routes, process_file, validate_file_write
+    from memhub.hub.wiki import install_topic_routes, publish_topics
+
+    install_file_routes(app, root, verify)
+
     @app.post("/v1/hub/writes", dependencies=[Depends(verify)])
     async def submit_write(body: HubWriteRequest):
-        if not body.content.strip() and not body.messages:
+        if not body.file_version and not body.content.strip() and not body.messages:
             raise HTTPException(
                 status_code=400,
                 detail="content and messages cannot both be empty",
@@ -721,6 +737,12 @@ def create_hub_app(
         if known is not None:
             # 同号查回优先，不能按新排除配置或当前版本改判旧请求。
             payload = {"request_id": body.request_id, "raw_only": body.raw_only}
+        elif body.file_version:
+            payload = {k: v for k, v in original.items() if v is not None}
+            await asyncio.to_thread(validate_file_write, client, payload)
+            # 引句只用于核对原件，回执与队列仅需定位。
+            payload.pop("excerpt", None)
+            payload["raw_only"] = False
         else:
             excluded = await asyncio.to_thread(
                 is_excluded_workspace, body.workspace_id, client.settings.memhub_excluded_projects
@@ -1014,6 +1036,8 @@ def create_hub_app(
         if warnings:
             out["warnings"] = warnings
         return out
+
+    install_topic_routes(app, root, verify, recall_payload)
 
     def embed_identity() -> dict[str, Any]:
         resolved = app.state.client.settings

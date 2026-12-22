@@ -75,10 +75,16 @@ class SourceTurn:
             header = dict(message=index, role=source["role"], at=raw.memory_at,
                           known=known, references=source.get("references", []),
                           maintenance=raw.custom.get("maintenance", False))
+            text = raw.content
             if source.get("denied_spans"):
                 header["denied_spans"] = source["denied_spans"]
+                # 只在提炼副本等长遮盖已拒指令，原话与引句定位仍按净化后全文。
+                chars = list(text)
+                for a, b in source["denied_spans"]:
+                    chars[a:b] = " " * (b - a)
+                text = "".join(chars)
             prefix = json.dumps(header, ensure_ascii=False)
-            for chunk in chunk_text_for_llm(raw.content[start:end], budget):
+            for chunk in chunk_text_for_llm(text[start:end], budget):
                 block = prefix + "\n[" + source["role"] + "]: " + chunk
                 if batch and budget and len("\n".join(batch)) + len(block) > budget:
                     yield "\n".join(batch)
@@ -126,7 +132,7 @@ class SourceTurn:
             span = _locate(raw.content[start:stop], item)
             if span:
                 span = [start + n for n in span]
-            elif self.selected and len(meta) == 1 and "quote" not in item:
+            elif self.selected and len(meta) == 1 and "quote" not in item and source.get("kind") != "file":
                 span = self.selected
             else:
                 self.part(raw, [start, stop])
@@ -274,6 +280,7 @@ class SourceTurn:
                     tid = op.target_ids[0]
                     old = resolved.get(tid) or targets[tid]
                     custom["fact_id"] = old.custom.get("fact_id", old.node_id)
+                    node.tags = list(dict.fromkeys([*old.tags, *node.tags]))
                     if old.custom.get("quiet"):
                         custom["quiet"] = True
             else:
@@ -293,7 +300,7 @@ class SourceTurn:
         ambiguous = self.shared.pop("unlocated", False) or any(p["outcome"] == "ambiguous" for p in self.parts)
         result = dict(outcome="ambiguous" if ambiguous else "saved" if changes else "raw",
                       changes=list(changes.values()))
-        if len(self.parts) > 1:
+        if len(self.parts) > 1 or self.raws[0].custom["source"].get("kind") == "file":
             result["parts"] = self.parts
         if not ambiguous and self.parts and all(p.get("reused") for p in self.parts):
             result["reused"] = True

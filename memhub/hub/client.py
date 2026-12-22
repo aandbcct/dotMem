@@ -57,7 +57,7 @@ class HubClient:
     async def __aexit__(self, *_exc: object) -> None:
         await self.aclose()
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+    async def _request(self, method: str, path: str, *, binary: bool = False, **kwargs: Any) -> Any:
         if self.expected_instance is not None and not self._connected and path != "/v1/hub/identity":
             await self.identity()
         try:
@@ -70,7 +70,7 @@ class HubClient:
         except httpx.TransportError:
             self._connected = False
             raise
-        return response.json()
+        return response.content if binary else response.json()
 
     async def identity(self) -> dict[str, Any]:
         data = await self._request("GET", "/v1/hub/identity")
@@ -122,6 +122,45 @@ class HubClient:
         if assistant_models is not None:
             body["assistant_models"] = assistant_models
         return await self._request("POST", "/v1/hub/writes", json=body)
+
+    async def upload_file(
+        self, path: Path, *, request_id: str, file_id: str | None = None,
+        expected_version: str | None = None, tags: str = "", topic: str = "",
+    ) -> dict:
+        """只打开本人选定的客户端文件。服务端只接收文件名与字节。"""
+        fields = dict(request_id=request_id, file_id=file_id, expected_version=expected_version,
+                      tags=tags, topic=topic)
+        with path.open("rb") as stream:
+            return await self._request("POST", "/v1/hub/files", files={"file": (path.name, stream)},
+                                       data={k: v for k, v in fields.items() if v})
+
+    async def files(self, query: str = "", *, purpose: str = "auto", limit: int = 20,
+                    cursor: str | None = None) -> dict:
+        params = {"query": query, "purpose": purpose, "limit": limit}
+        if cursor is not None:
+            params["cursor"] = cursor
+        return await self._request("GET", "/v1/hub/files", params=params)
+
+    async def file(self, file_version: str, *, purpose: str = "auto", passages: bool = False,
+                   page: int | None = None, span: tuple[int, int] | None = None,
+                   query: str = "", cursor: str | None = None) -> dict:
+        path = "/v1/hub/files/" + quote(file_version, safe="")
+        params = {"purpose": purpose}
+        if passages:
+            path += "/passages"
+            if page is not None:
+                params["page"] = page
+            if span:
+                params.update(start=span[0], end=span[1])
+            if query:
+                params["query"] = query
+            if cursor is not None:
+                params["cursor"] = cursor
+        return await self._request("GET", path, params=params)
+
+    async def file_content(self, file_version: str, *, purpose: str) -> bytes:
+        path = "/v1/hub/files/" + quote(file_version, safe="") + "/content"
+        return await self._request("GET", path, params={"purpose": purpose}, binary=True)
 
     async def write_status(self, request_id: str) -> dict[str, Any]:
         return await self._request("GET", f"/v1/hub/writes/{quote(request_id, safe='')}")

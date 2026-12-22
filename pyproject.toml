@@ -30,6 +30,8 @@ dependencies = [
 # REST API & Hub Core (`memhub serve-api`, `memhub serve`, `from memhub.api import create_app`)
 api = [
     "fastapi>=0.110",
+    "python-multipart>=0.0.20",
+    "pypdf>=5.0",
     "uvicorn>=0.29",
     "watchfiles>=0.20",
 ]

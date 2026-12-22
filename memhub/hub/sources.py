@@ -1584,12 +1584,17 @@ def _public(text: str) -> str:
     return sanitize_spans(text, [])[0]
 
 
+def in_wiki_directory(path: Path) -> bool:
+    directory = os.getenv("MEMHUB_WIKI_DIR")
+    return bool(directory and path.resolve().is_relative_to(Path(directory).resolve()))
+
+
 async def register_prompt(source: str, payload: dict, hub_dir: str | Path | None) -> str | None:
     """宿主在工具执行前登记本轮位置。记录可能在钩子返回后才追加。"""
     path = locate_transcript(source, payload)
     session = payload.get("session_id") or payload.get("sessionId")
     prompt = _public(payload.get("prompt", ""))
-    if not session or not prompt.strip() or not path or not path.is_file():
+    if not session or not prompt.strip() or not path or not path.is_file() or in_wiki_directory(path):
         return None
     path = path.resolve()
     with CursorStore(hub_dir) as cursors:
@@ -1623,7 +1628,7 @@ async def resolve_prompt(hub_dir: str | Path | None, locator: str, mode: str, qu
         source, session, name, generation, position, digest, workspace = row
         path = Path(name)
         async with cursors.lock(source, name):
-            if not path.is_file() or path.resolve() != path:
+            if not path.is_file() or path.resolve() != path or in_wiki_directory(path):
                 return None
             if generation != cursors.transcript(source, path)[0] or not cursors.prompt(locator):
                 return None
@@ -1737,6 +1742,8 @@ async def scan_file(
     fallback_workspace: str | None = None,
 ) -> int:
     """按原路径串行接收。Codex、Claude 每轮独立确认；旧来源保留原批量和空闲语义。"""
+    if in_wiki_directory(path):
+        return 0
     spec = SOURCE_SPECS[source]
     if source == "agentica" and _is_agentica_excluded(path):
         return 0
