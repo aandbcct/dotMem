@@ -284,9 +284,10 @@ class Settings(BaseSettings):
     # Hub prompt-hook progressive disclosure (experimental calibration knobs):
     # shared char/line cap across project view + dynamic recall + L0 excerpts,
     # and score threshold above which procedures expand their full solution.
-    hub_inject_max_chars: int = 3_000
-    hub_inject_max_lines: int = 120
+    hub_inject_max_chars: int = 1_000
+    hub_inject_max_lines: int = 40
     hub_procedure_full_score: float = 0.40
+    hub_inline_project_view: bool = False
 
     @field_validator(
         "jev_timeout",

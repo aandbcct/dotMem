@@ -14,7 +14,11 @@ import pytest
 from conftest import FakeJev, FakeLLMClient
 
 from memhub import MemoryClient
-from memhub.cli.hub import build_hub_prompt_context
+from memhub.cli.hub import (
+    _materialize_project_view_ref,
+    _resolve_effective_cap,
+    build_hub_prompt_context,
+)
 from memhub.coding.preproc import extract_tool_signals
 from memhub.config import Settings
 from memhub.hub.browse import inspect_local_procedure_files
@@ -306,7 +310,45 @@ async def test_live_project_view_surfaces_wording_mismatched_rules_and_invalidat
             assert recalled["memories"]["normal"] == []
             assert recalled["memories"]["procedures"] == []
             assert recalled["inject_policy"]["max_chars"] == 2400
-            ctx = build_hub_prompt_context(recalled, prompt, workspace="/w/ledger-svc")
+            assert recalled["inject_policy"]["inline_project_view"] is False
+            # Default mode emits a compact on-demand ref pointer instead of the full table.
+            pv_path, pv_digest = _materialize_project_view_ref(
+                recalled.get("project_view"), str(tmp_path / "hub"), "/w/ledger-svc"
+            )
+            assert pv_path is not None
+            pv_text = Path(pv_path).read_text(encoding="utf-8")
+            assert "严禁读写 /data/ledger/prod.db 生产库" in pv_text
+            assert f"id={proc_id[:8]}" in pv_text
+            assert "CSS Modules" not in pv_text
+            seen_ref: set[str] = set()
+            emitted_ref: set[str] = set()
+            ref_ctx = build_hub_prompt_context(
+                recalled,
+                prompt,
+                workspace="/w/ledger-svc",
+                project_view_ref_path=pv_path,
+                project_view_digest=pv_digest,
+                seen_tokens=seen_ref,
+                emitted_tokens=emitted_ref,
+            )
+            assert pv_path in ref_ctx
+            assert "【项目约定与目录 Project View】" not in ref_ctx
+            # Second turn with same digest suppresses the ref line via seen_tokens.
+            seen_ref.update(emitted_ref)
+            ref_ctx_2 = build_hub_prompt_context(
+                {**recalled, "conversations": []},
+                prompt,
+                workspace="/w/ledger-svc",
+                project_view_ref_path=pv_path,
+                project_view_digest=pv_digest,
+                seen_tokens=seen_ref,
+            )
+            assert pv_path not in ref_ctx_2
+
+            # Explicit inline_project_view=True preserves full inline table rendering.
+            ctx = build_hub_prompt_context(
+                recalled, prompt, workspace="/w/ledger-svc", inline_project_view=True
+            )
             assert "【项目约定与目录 Project View】" in ctx
             assert "严禁读写 /data/ledger/prod.db 生产库" in ctx
             assert f"id={proc_id[:8]}" in ctx
@@ -319,7 +361,7 @@ async def test_live_project_view_surfaces_wording_mismatched_rules_and_invalidat
             )
             recalled_after_edit = await hub.recall(query=prompt, workspace="/w/ledger-svc")
             ctx_after_edit = build_hub_prompt_context(
-                recalled_after_edit, prompt, workspace="/w/ledger-svc"
+                recalled_after_edit, prompt, workspace="/w/ledger-svc", inline_project_view=True
             )
             assert "Docker 临时库" in ctx_after_edit
             assert "pytest tmp_path" not in ctx_after_edit
@@ -328,7 +370,7 @@ async def test_live_project_view_surfaces_wording_mismatched_rules_and_invalidat
             await hub.delete_memory(updated["memory_id"])
             recalled_after_del = await hub.recall(query=prompt, workspace="/w/ledger-svc")
             ctx_after_del = build_hub_prompt_context(
-                recalled_after_del, prompt, workspace="/w/ledger-svc"
+                recalled_after_del, prompt, workspace="/w/ledger-svc", inline_project_view=True
             )
             assert "Docker 临时库" not in ctx_after_del
     await core.aclose()
@@ -1015,7 +1057,12 @@ def test_budget_returns_dropped_rule_to_project_view_without_slicing() -> None:
             "procedures": [],
         },
         "conversations": [],
-        "inject_policy": {"max_chars": 420, "max_lines": 40, "procedure_full_score": 0.40},
+        "inject_policy": {
+            "max_chars": 420,
+            "max_lines": 40,
+            "procedure_full_score": 0.40,
+            "inline_project_view": True,
+        },
     }
     ctx = build_hub_prompt_context(payload, "补一个回归用例")
     assert "严禁读写 /data/prod.db" in ctx
@@ -1115,3 +1162,62 @@ def test_pi_bash_execution_signal_reads_message_role(tmp_path: Path) -> None:
     )
     assert isinstance(sig["at"], int) and sig["at"] > 0
     assert "2 failed" in sig["error"]
+
+
+def test_project_view_ref_atomic_permissions_self_heal_and_truncation(tmp_path: Path) -> None:
+    import concurrent.futures
+    import os
+    import stat
+
+    hub_dir = tmp_path / "hub"
+    ws = "/w/concurrent-repo"
+    # 1. Permissions + concurrent writers produce valid UTF-8 with no FileNotFoundError.
+    def worker(idx: int) -> tuple[str | None, str | None]:
+        pv = {
+            "workspace": ws,
+            "conventions": [
+                {"memory_id": f"r-{idx}-{j}", "content": f"中文约定 {idx}-{j}：严禁跳过单测"}
+                for j in range(15)
+            ],
+            "procedures": [],
+        }
+        return _materialize_project_view_ref(pv, str(hub_dir), ws)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(worker, range(32)))
+
+    paths = {p for p, _ in results}
+    assert len(paths) == 1 and None not in paths
+    target = Path(next(iter(paths)))
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert stat.S_IMODE(target.parent.stat().st_mode) == 0o700
+    assert not list(target.parent.glob("*.tmp"))
+    # Valid UTF-8 content.
+    assert "中文约定" in target.read_text(encoding="utf-8")
+
+    # 2. Self-heals when existing file is corrupted with truncated UTF-8 bytes.
+    target.write_bytes(b"# broken \xe4\xb8")
+    healed_path, _ = worker(99)
+    assert healed_path == str(target)
+    assert "中文约定 99-0" in target.read_text(encoding="utf-8")
+
+    # 3. Truncation notice appears when conventions exceed PROJECT_VIEW_REF_MAX_CHARS.
+    huge_pv = {
+        "workspace": ws,
+        "conventions": [
+            {"memory_id": f"big-{j}", "content": f"超长约定 {j} " + ("内容" * 80)}
+            for j in range(250)
+        ],
+        "procedures": [],
+    }
+    trunc_path, _ = _materialize_project_view_ref(huge_pv, str(hub_dir), ws)
+    assert trunc_path is not None
+    trunc_text = Path(trunc_path).read_text(encoding="utf-8")
+    assert "已按" in trunc_text and "共 250 条" in trunc_text
+
+    # 4. _resolve_effective_cap preserves 0 (unlimited) and caps local <= policy.
+    assert _resolve_effective_cap(0, 3000) == 0
+    assert _resolve_effective_cap(0, None) == 0
+    assert _resolve_effective_cap(1000, 3000) == 1000
+    assert _resolve_effective_cap(1000, 0) == 1000
+    assert _resolve_effective_cap(2000, 1000) == 1000

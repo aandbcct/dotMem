@@ -101,7 +101,9 @@ Python 侧的全量语料读取与缓存重建。
 项目视图计算会话边界只读取 L0 的元数据（`get_metadata_nodes`），不把原始对话
 正文拉进 Python；本机 1895 条 L0 实测这一步的读取耗时与读全文相当，收益是内存
 占用而不是时延。原始对话的 BM25 语料也限定 `is_latest`。注入文本有
-`hub_inject_max_chars`（默认 3000）等硬上限，长度不随库增长。
+`hub_inject_max_chars`（默认 1000）与 `hub_inject_max_lines`（默认 40）硬上限，
+且 `hub_inline_project_view` 默认 `false`（完整项目视图原子落盘至 `<hub_dir>/project-views/`
+仅注入单行可召回 ref 指针），长度不随库增长。
 
 **怎么观测。** `/v1/hub/status` 的 `recall` 按 `warm` / `after_write` / `cold` /
 `embedding` 分桶记录最近 15 分钟样本，`memhub doctor` 只在最近 5 个样本里至少
