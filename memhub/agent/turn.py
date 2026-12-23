@@ -114,6 +114,8 @@ class SourceTurn:
 
     def locate(self, meta):
         proposals = []
+        projects = {}
+        omitted = []
         if not self.selected:
             for raw in self.raws:
                 for claim in self.claims[raw.node_id]:
@@ -151,20 +153,30 @@ class SourceTurn:
             if len(match) == 1 and match[0]["span"][0] < span[1] and match[0]["span"][1] > span[0]:
                 self.part(raw, match[0]["span"], self.known[match[0]["memory_id"]], reused=True)
                 continue
-            # 名称和方向只能从本条出处核实，不能把上下文、其他消息或模型给的 ID 当证据。
+            # 仅原句内的名称可用于身份、改名和有向关系。省略的项目归属另按原文顺序核实。
             quote = raw.content[slice(*span)]
             entities = []
             for e in item["entities"] if isinstance(item.get("entities"), list) else []:
                 if not isinstance(e, dict) or not all(
                     isinstance(e.get(k), str) and e[k].strip() for k in ("name", "type", "role")
-                ) or e["name"] not in quote or e["role"] not in ROLES:
+                ) or e["role"] not in ROLES:
                     continue
                 entity = {k: e[k] for k in ("name", "type", "role")}
+                if e["name"] not in quote:
+                    if source["role"] == "user" and e["type"] == e["role"] == "project":
+                        omitted.append((raw.node_id, span[0], entities, entity))
+                    continue
+                if e["type"] == "project":
+                    key = raw.node_id, e["name"]
+                    projects[key] = min(projects.get(key, span[1]), span[1])
                 if e.get("object_id") in ((self.context or {}).get("objects") or []):
                     entity["object_id"] = e["object_id"]
                 if (e.get("identity") is True and item["kind"] != "intention"
                         and item.get("type", "fact") == "fact" and item.get("mood") != "possible"):
                     entity["identity"] = True
+                    description = e.get("description")
+                    if isinstance(description, str) and description.strip() and description in quote:
+                        entity["description"] = description
                 previous = e.get("previous_name")
                 if isinstance(previous, str) and previous and previous in quote and source["role"] == "user":
                     entity["previous_name"] = previous
@@ -196,6 +208,11 @@ class SourceTurn:
                 item.pop(field, None)
             if item not in proposals:
                 proposals.append(item)
+        # 只接受模型逐项指出、同条本人原文中此前确实出现过的项目，不能由省略项继续传递。
+        for source_id, start, entities, entity in omitted:
+            end = projects.get((source_id, entity["name"]))
+            if end is not None and end <= start and entity not in entities:
+                entities.append(entity)
         return proposals
 
     def protect(self, ops, meta):
@@ -265,6 +282,9 @@ class SourceTurn:
                 custom.update(fact_id=node.node_id, source_node_id=raw.node_id,
                               mood=item["mood"], role=item["speaker"])
                 if item["entities"]:
+                    identities = [e for e in item["entities"] if e.get("identity")]
+                    if len(identities) == 1 and identities[0].get("description"):
+                        custom["identity_description"] = identities[0]["description"]
                     self.shared.setdefault("candidates", []).append(dict(
                         basis=node.node_id, entities=item["entities"], links=item["links"]))
                     if self.context and self.context.get("objects"):

@@ -1358,6 +1358,16 @@ class ChromaVectorStore(VectorStore):
         with self._guard():
             return relations.names(self._journal, ids)
 
+    def unlinked_mentions(self, versions, names):
+        """批查从未挂边的同名原始候选，已撤销的关联也不得借此重新出现。"""
+        with self._guard():
+            return self._journal.execute(
+                "SELECT basis,name FROM entity_terms t WHERE basis IN (SELECT value FROM json_each(?)) "
+                "AND name IN (SELECT value FROM json_each(?)) "
+                "AND NOT EXISTS (SELECT 1 FROM relations r WHERE r.basis=t.basis)",
+                (json.dumps(versions), json.dumps(names)),
+            ).fetchall()
+
     def carry_relations(self, previous, new, changes):
         """更正只沿用正文仍明确点名的端点，不把原断言关系当新证据。"""
         edges = self.relations(versions=[previous.node_id])
@@ -1365,6 +1375,10 @@ class ChromaVectorStore(VectorStore):
                                    if e[k + "_type"] == "entity"})
         mentioned = {eid for eid, labels in names.items()
                      if any(label["name"] in new.content for label in labels)}
+        # 更正后仍是端点材料，不能按单纯的身份介绍折叠；不沿用旧方向或断言。
+        if mentioned and ((previous.custom or {}).get("relation_material") or
+                          any(e["from_type"] == "entity" for e in edges)):
+            new.custom["relation_material"] = True
         for item in edges:
             if item["basis"] != previous.node_id or item["to"] not in mentioned:
                 continue

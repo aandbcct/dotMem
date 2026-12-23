@@ -285,3 +285,58 @@ async def test_pending_correction_preserves_other_claim(client, fake_llm):
     item, = (await process_write(client, sample))["changes"]
     assert client.factory.vector.get(item["memory_id"]).content == "传感器已更换。"
     assert "待确认" in fake_llm.calls[0]["system"]
+
+
+async def test_project_ellipsis_keeps_individual_spans_and_explicit_roles(client, fake_llm):
+    intro, done, plan, other = "星图是我的观测项目。", "镜片已采购，", "下一步复测。", "另一个展览与此无关。"
+    project = dict(name="星图", type="project", role="project")
+    identity = dict(project, role="subject", identity=True, description="观测项目")
+    fake_llm.responses["extract"] = {
+        "facts": [
+            fact(done, type="fact", entities=[
+                dict(project, identity=True, previous_name="镜片", description="镜片"),
+                dict(name="镜片", type="device", role="mention"),
+            ], links=[{"from": "星图", "relation": "采购", "to": "镜片"}]),
+            fact(intro, type="fact", entities=[identity]),
+            fact(other),
+        ],
+        "intentions": [fact(plan, type="decision", entities=[project])],
+    }
+    text = intro + done + plan + other
+    result = await process_write(client, turn(text))
+    assert [text[slice(*p["span"])] for p in result["parts"]] == [intro, done, plan, other]
+    desc, purchase, retest, unrelated = [p["memory_id"] for p in result["parts"]]
+    store = client.factory.vector
+    assert store.get(desc).custom["identity_description"] == "观测项目"
+    eid = store.relations(versions=[desc])[0]["to"]
+    for mid in (purchase, retest):
+        edge, = store.relations(versions=[mid])
+        assert edge["to"] == eid and edge["relation"] == "project"
+        assert "identity_description" not in store.get(mid).custom
+    assert not store.relations(versions=[unrelated])
+    assert store.entity_names([eid])[eid] == [dict(name="星图", basis=desc, type="project")]
+    assert len(fake_llm.calls) == 1
+
+
+async def test_project_ellipsis_requires_visible_earlier_user_mention(client, fake_llm):
+    intro, mention = "星图是我的观测项目。", "星图开始了。"
+    project = dict(name="星图", type="project", role="project")
+    fake_llm.responses["extract"] = {"facts": [
+        fact(intro, type="fact", entities=[dict(project, identity=True, description="虚构描述")])
+    ]}
+    saved, = (await process_write(client, turn(intro)))["changes"]
+    store = client.factory.vector
+    assert "identity_description" not in store.get(saved["memory_id"]).custom
+    sample = turn("设计完成。" + mention, "改装完成。", mention + "采购完成。", mention + "检查完成。", key="two")
+    sample["messages"][2]["denied_spans"] = [[0, len(mention)]]
+    sample["messages"][3]["role"] = "assistant"
+    fake_llm.responses["extract"] = {"facts": [
+        fact(quote, i, entities=[project])
+        for i, quote in [(1, mention), (1, "设计完成。"), (2, "改装完成。"),
+                         (3, mention), (3, "采购完成。"), (4, mention), (4, "检查完成。")]
+    ]}
+    result = await process_write(client, sample)
+    assert len(result["changes"]) == 6
+    for change in result["changes"]:
+        mid = change["memory_id"]
+        assert bool(store.relations(versions=[mid])) == (store.get(mid).content == mention)

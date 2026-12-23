@@ -107,7 +107,9 @@ def _expand(client, body, candidates):
             # 名称之外须由身份描述直接支撑。相同的向量不代表所有名称都在问题中。
             unique_description = sum(v["basis"] == basis for v in names.values()) == 1
             score = _cosine_score(embedding, node.embedding)
-            if unique_description and (query in node.content.casefold() or score >= 0.60):
+            description = (node.custom or {}).get("identity_description")
+            if unique_description and (query in node.content.casefold() or score >= 0.60
+                                       or (description and description.casefold() in query)):
                 matches[eid] = terms.intersection(tokenize(node.content)), score
         # 只剔除词项被另一描述完全覆盖且语义更弱的候选，保留并列与各有依据的比较对象。
         for eid, (matched, score) in matches.items():
@@ -160,7 +162,19 @@ def result(client, body, groups, hits, sessions, retired):
         if objects or (body.context and body.context.objects is not None):
             # 先交路径的依据，再交同对象的事实。无归属条目不能充当项目进度。
             linked = [mid for link in links for mid in link["basis"]]
-            normal = list(dict.fromkeys([*linked, *(mid for mid in normal if mid in paths), *paths]))
+            # 端点依据更正后可能没有剩余方向，保留原本命中的正文，不为自身造路径。
+            materials = {o["basis"] for o in objects if (selected[o["basis"]].custom or {}).get("relation_material")}
+            hits_on_object = [mid for mid in normal if mid in paths or mid in materials]
+            related = list(dict.fromkeys([*linked, *hits_on_object, *paths]))
+            # 直接点名时保留原本命中的同名独立材料，不按名称猜测归属，也不扩大指定对象的范围。
+            if not body.context or body.context.objects is None:
+                names = [o["name"] for o in objects if o["name"].casefold() in body.query.casefold()]
+                remaining = [mid for mid in normal if mid not in related]
+                if names and remaining:
+                    independent = {mid for mid, name in vector.unlinked_mentions(remaining, names)
+                                   if name in selected[mid].content}
+                    related.extend(mid for mid in remaining if mid in independent)
+            normal = related
         if body.purpose != "auto":
             named = vis.available(vector, _named(client, body), body.purpose)
             selected.update(named)

@@ -118,6 +118,7 @@ def resolve(vector, db, scope, nodes, changes):
         matches = options & selected or options
         return next(iter(matches)) if len(matches) == 1 else None
 
+    declared = {(e["type"], e["name"]) for c in candidates for e in c["entities"] if e.get("identity")}
     pending = {}
     for candidate in candidates:
         mid = candidate["basis"]
@@ -137,9 +138,11 @@ def resolve(vector, db, scope, nodes, changes):
                 eid = unique(kind, previous)
                 if not eid:
                     continue
-            elif e.get("identity") or name in endpoints:
+            # 已知或本批明确声明的端点只连边，不能让进度及其更正替代身份依据。
+            elif e.get("identity") or (name in endpoints and (kind, name) not in declared
+                                       and (kind, name) not in identities):
                 # 独立身份陈述不能只凭同名合并；有向语句的既知端点复用已有充分依据。
-                if not e.get("identity") or name in endpoints or identities.get((kind, name), set()) & selected:
+                if name in endpoints or identities.get((kind, name), set()) & selected:
                     eid = unique(kind, name)
                     if not eid and identities.get((kind, name)):
                         continue

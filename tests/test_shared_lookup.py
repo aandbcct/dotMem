@@ -69,6 +69,109 @@ async def test_project_from_description_and_selection(lookup, fake_llm, reverse)
     assert detail["relations"][0]["to"] == obj["id"]
 
 
+async def test_progress_link_does_not_replace_identity_after_correction(lookup, fake_llm):
+    client, http = lookup
+    project = dict(name="青禾", type="project")
+    desc = await add(http, fake_llm, "intro", "青禾是我的个人助理项目。",
+                     [dict(project, role="subject", identity=True)])
+    old = await add(http, fake_llm, "before", "青禾的试用推迟到周六。",
+                    [dict(project, role="project"), dict(name="试用", type="task", role="subject")],
+                    [{"from": "青禾", "relation": "推迟", "to": "试用"}], kind="progress")
+    before = await ask(http, "青禾")
+    assert before["links"][0]["basis"] == [old]
+    new = await write(http, "correction", "改到周日", target=old,
+                      replacement="青禾项目试用日期从周六改为周日。", mode="correct")
+    result = await ask(http, "青禾项目试用日期")
+    obj, = (o for o in result["objects"] if o["name"] == "青禾")
+    assert obj["basis"] == desc
+    assert len(client.factory.vector.entity_names([obj["id"]])[obj["id"]]) == 1
+    row, = result["memories"]["normal"]
+    assert row["memory_id"] == new and row["path"] == [desc, obj["id"], new]
+    assert "links" not in result
+
+
+async def test_corrected_relation_basis_without_separate_identity(lookup, fake_llm):
+    _, http = lookup
+    old = await add(http, fake_llm, "move", "摄影展从北楼移到了东楼。",
+                    [dict(name="摄影展", type="event", role="subject"),
+                     dict(name="东楼", type="location", role="participant")],
+                    [{"from": "摄影展", "relation": "移到", "to": "东楼"}])
+    assert (await ask(http, "摄影展"))["links"][0]["basis"] == [old]
+    current = await write(http, "correct", "改到南楼", target=old,
+                          replacement="摄影展展场从东楼换到南楼。", mode="correct")
+    result = await ask(http, "摄影展的展场在哪里？")
+    obj, = result["objects"]
+    assert obj["basis"] == current
+    row, = result["memories"]["normal"]
+    assert row["memory_id"] == current and row["content"] == "摄影展展场从东楼换到南楼。"
+    assert "path" not in row and "links" not in result
+    assert not (await ask(http, "南楼")).get("objects")
+    latest = await write(http, "correct-again", "改到西楼", target=current,
+                         replacement="摄影展展场在西楼。", mode="correct")
+    row, = (await ask(http, "摄影展"))["memories"]["normal"]
+    assert row["memory_id"] == latest and "path" not in row
+
+
+async def test_corrected_description_alone_is_not_progress(lookup, fake_llm):
+    _, http = lookup
+    old = await add(http, fake_llm, "intro", "云岭是我的自然摄影项目。",
+                    [dict(name="云岭", type="project", role="subject", identity=True)])
+    current = await write(http, "correct", "改成风光摄影", target=old,
+                          replacement="云岭是我的风光摄影项目。", mode="correct")
+    result = await ask(http, "云岭项目进度")
+    assert result["objects"][0]["basis"] == current and not result["memories"]["normal"]
+
+
+async def test_exact_description_in_question_below_semantic_threshold(lookup, fake_llm, fake_embed, monkeypatch):
+    _, http = lookup
+    calls = []
+
+    def embed(text):
+        calls.append(text)
+        if text.startswith("我的"):
+            return [0.58, 0.8146] + [0.0] * 62
+        return [1.0] + [0.0] * 63
+
+    monkeypatch.setattr(fake_embed, "embed_sync", embed)
+    for name, topic in (("苍山", "自然摄影"), ("云岭", "自然摄影"), ("白露", "自然教育")):
+        entity = dict(name=name, type="project")
+        await add(http, fake_llm, name, f"{name}是我的{topic}项目。",
+                  [dict(entity, role="subject", identity=True, description=topic + "项目")])
+        await add(http, fake_llm, name + "进度", f"{name}的筹备已完成。",
+                  [dict(entity, role="project")], kind="progress")
+    calls.clear()
+    query = "我的自然摄影项目进展如何？"
+    result = await ask(http, query, limit=8)
+    assert calls == [query]
+    assert {o["name"] for o in result["objects"]} == {"苍山", "云岭"}
+    assert {r["content"] for r in result["memories"]["normal"]} == {"苍山的筹备已完成。", "云岭的筹备已完成。"}
+    assert not (await ask(http, "我的自然科学项目进展如何？", limit=8)).get("objects")
+
+
+async def test_named_unlinked_candidate_remains_independent(lookup, fake_llm):
+    client, http = lookup
+    name = "论文实验"
+    project = dict(name=name, type="project")
+    await add(http, fake_llm, "intro", "论文实验是我的研究项目。",
+              [dict(project, role="subject", identity=True)])
+    original = await add(http, fake_llm, "plan", "论文实验结束后整理简历。",
+                         [dict(project, role="project")], kind="decision")
+    progress = await add(http, fake_llm, "done", "论文实验全部跑完了。",
+                         [dict(name=name, type="task", role="subject")], kind="progress")
+    revoked = await add(http, fake_llm, "error", "论文实验推迟了。",
+                        [dict(project, role="project")], kind="progress")
+    edge, = client.factory.vector.relations(versions=[revoked])
+    await write(http, "unlink", "取消这条关联", mode="relink", target=revoked, before=edge, after=None)
+    query = "整理简历，检查论文实验进度"
+    result = await ask(http, query, limit=8)
+    obj, = result["objects"]
+    rows = result["memories"]["normal"]
+    assert [r["memory_id"] for r in rows] == [original, progress]
+    assert not rows[1]["objects"] and "entities" not in rows[1] and "path" not in rows[1]
+    selected = await ask(http, query, context={"objects": [obj["id"]]}, limit=8)
+    assert [r["memory_id"] for r in selected["memories"]["normal"]] == [original]
+
+
 async def test_description_competes_on_distinguishing_terms(lookup, fake_llm, fake_embed, monkeypatch):
     _, http = lookup
     calls = []
