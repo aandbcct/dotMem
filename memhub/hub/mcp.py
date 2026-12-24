@@ -107,7 +107,8 @@ def _search_rows(memories: dict[str, Any], limit: int, links: list[dict] | None 
             "layer": item.get("layer", ""),
             "score": item.get("score", 0.0),
             "group": group,
-            **({"source_id": ref} if (ref := _source_ref(item)) else {}),
+            **({"source_id": ref[:8], "source_ids": item.get("source_ids") or [ref]}
+               if (ref := _source_ref(item)) else {}),
         }
         for group in _MEMORY_GROUPS
         for item in (memories.get(group) or [])
@@ -165,7 +166,8 @@ def _memory_view(item: dict[str, Any]) -> dict[str, Any]:
         view["content"] = clip(item.get("content", ""), GET_CHARS)
     ref = _source_ref(item)
     if ref:
-        view["source_id"] = ref
+        view["source_id"] = ref[:8]
+        view["source_ids"] = item.get("source_ids") or [ref]
     return view
 
 
@@ -286,8 +288,6 @@ def build_hub_mcp(
             payload = await resolve_prompt(hub_dir, locator, mode, sanitize_text(quote, redact=True), target, content)
             if payload is None:
                 return {"ok": False, "error": "无法核实本轮原句或所见完整版本，请本人确认。"}
-        elif mode == "remember":
-            payload = {"content": content, "request_id": f"hub-mcp:{uuid.uuid4()}"}
         else:
             return {"ok": False, "error": "缺少可核验的本人指令，请在本人界面操作。"}
         if workspace and not locator:
@@ -315,7 +315,7 @@ def build_hub_mcp(
     @mcp.tool(
         description=(
             "传本轮定位号 locator，按本人原句提交，不能改写。无定位号仅按普通材料提交。"
-            "pending 仅表示受理，只有 done 且 saved 才能确认保存。" + _SCOPE_NOTE
+            "普通写入异步受理，pending 不代表已形成事实。只有 done 且 saved 才能确认保存。" + _SCOPE_NOTE
         )
     )
     async def memory_add(ctx: Context, content: str, workspace: str | None = None, locator: str = "") -> dict:
@@ -324,6 +324,17 @@ def build_hub_mcp(
         content = sanitize_text(content, redact=True)
         if not content.strip():
             return {"ok": False, "skipped": "private"}
+        if resolve_write is None and not locator:
+            scope = {"workspace_id": workspace} if workspace else {}
+            async with core() as hub:
+                receipt = await _call(hub.write(content=content, request_id=f"hub-mcp:{uuid.uuid4()}", **scope))
+            if receipt.get("ok") is False:
+                return receipt
+            if skipped := (receipt.get("result") or {}).get("skipped"):
+                return {"ok": False, "skipped": skipped}
+            if receipt.get("status") == "failed":
+                return {**receipt, "ok": False}
+            return {**receipt, "ok": True, "hint": "写入已受理，不需要轮询或重复写入。pending 不代表已形成事实。"}
         return await submit("remember", content, workspace=workspace, locator=locator, quote=content)
 
     @mcp.tool(
@@ -424,7 +435,7 @@ def build_hub_mcp(
 
     @mcp.tool(
         description=(
-            "传 locator、本轮指令原句 quote 和所见完整 memory_id。"
+            "更正传 memory_id 和 content。宿主提供本轮定位时同时传 locator 和指令原句 quote。"
             "action 取 correct（content 填完整新说法）、quiet、resume、outdated 或 archive。"
             "memory_id 取自 memory_list / memory_search 的 id，content 是完整的第三人称陈述句。"
             "冲突时核对所见版本，不能覆盖别处已更新的内容。" + _SCOPE_NOTE
@@ -436,18 +447,34 @@ def build_hub_mcp(
             return {"ok": False, "skipped": "excluded"}
         if action not in ("correct", "quiet", "resume", "outdated", "archive"):
             return {"ok": False, "error": "无效的维护动作。"}
-        return await submit(action, sanitize_text(content, redact=True), memory_id, workspace, locator, quote)
+        content = sanitize_text(content, redact=True)
+        if action == "correct" and not content.strip():
+            return {"ok": False, "error": "更正内容不能为空。"}
+        # 只在没有来源核验信息时接受原参数。核验失败不得降级重试。
+        if action == "correct" and resolve_write is None and not locator and not quote:
+            async with core() as hub:
+                result = await _call(hub.update_memory(memory_id, content))
+            if result.get("ok") is False:
+                return result
+            return {"ok": True, "memory_id": result["memory_id"], "hint": "记忆已更正并生效。"}
+        return await submit(action, content, memory_id, workspace, locator, quote)
 
     @mcp.tool(
         description=(
             "删除（归档）一条已失效的记忆，memory_id 取自 memory_list / memory_search 的 id。"
-            "仅在用户明确要求忘掉时使用，附本轮 locator 和指令原句 quote。" + _SCOPE_NOTE
+            "仅在用户明确要求忘掉时使用。宿主提供定位时同时附本轮 locator 和指令原句 quote。" + _SCOPE_NOTE
         )
     )
     async def memory_delete(ctx: Context, memory_id: str, workspace: str | None = None,
                             locator: str = "", quote: str = "") -> dict:
         if await excluded(workspace, ctx):
             return {"ok": False, "skipped": "excluded"}
+        if resolve_write is None and not locator and not quote:
+            async with core() as hub:
+                result = await _call(hub.delete_memory(memory_id))
+            if result.get("ok") is False:
+                return result
+            return {"ok": True, "memory_id": result.get("memory_id", memory_id), "hint": "记忆已删除。"}
         return await submit("archive", "", memory_id, workspace, locator, quote)
 
     @mcp.tool(

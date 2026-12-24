@@ -57,7 +57,7 @@ class StubCore:
             },
         ]
 
-    async def write(self, *, content: str, request_id: str, wait: bool) -> dict:
+    async def write(self, *, content: str, request_id: str) -> dict:
         self.calls.append(("write", content))
         return {"request_id": request_id, "status": "pending"}
 
@@ -175,15 +175,15 @@ async def test_tools_cover_the_full_memory_lifecycle() -> None:
     assert "已绑定本机个人记忆" in tools["memory_status"].description
 
 
-async def test_pending_is_not_confirmed() -> None:
+async def test_remember_is_one_call_and_a_terminal_result() -> None:
     core = StubCore()
     server = build_hub_mcp(client=core)
     body = _payload(
         await server.call_tool("memory_add", {"content": "用户要求前端改动在真实页面验证"})
     )
-    assert body["ok"] is False
+    assert body["ok"] is True
     assert body["status"] == "pending"
-    assert "未确认" in body["hint"]
+    assert "不需要轮询" in body["hint"]
     assert core.calls == [("write", "用户要求前端改动在真实页面验证")]
 
 
@@ -293,7 +293,7 @@ async def test_memory_get_expands_procedure_by_short_id() -> None:
     mem = body["memory"]
     assert mem["memory_id"].startswith("a1b2c3d4")
     assert mem["procedure"]["solution"] == "Use BEGIN IMMEDIATE"
-    assert mem["source_id"] == "37c85fe9-1111-2222-3333-444455556666"
+    assert mem["source_id"] == "37c85fe9"
     assert core.calls == [("get_memory", "a1b2c3d4")]
 
 
@@ -306,7 +306,7 @@ async def test_list_only_returns_editable_current_rows() -> None:
     assert core.calls == [("list_memories",)]
 
 
-async def test_untrusted_mcp_cannot_update_or_archive() -> None:
+async def test_update_and_delete_are_one_call_each() -> None:
     core = StubCore()
     server = build_hub_mcp(client=core)
     updated = _payload(
@@ -315,12 +315,30 @@ async def test_untrusted_mcp_cannot_update_or_archive() -> None:
             {"memory_id": "m-current", "content": "用户鼓励用浏览器验证前端"},
         )
     )
-    assert updated["ok"] is False
+    assert updated["ok"] is True and updated["memory_id"] == "m-new"
     deleted = _payload(
         await server.call_tool("memory_delete", {"memory_id": "m-current"})
     )
-    assert deleted["ok"] is False
-    assert core.calls == []
+    assert deleted["ok"] is True
+    assert deleted["hint"] == "记忆已删除。"
+    assert core.calls == [
+        ("update_memory", "m-current", "用户鼓励用浏览器验证前端"),
+        ("delete_memory", "m-current"),
+    ]
+
+
+async def test_invalid_proof_never_retries_as_plain_edit(tmp_path) -> None:
+    core = StubCore()
+    server = build_hub_mcp(client=core, hub_dir=tmp_path)
+    for proof in ({"quote": "旧句"}, {"locator": "unknown"}, {"quote": "旧句", "locator": "unknown"}):
+        for tool in ("memory_update", "memory_delete"):
+            args = {"memory_id": "m-current", **proof}
+            if tool == "memory_update":
+                args["content"] = "新内容"
+            assert _payload(await server.call_tool(tool, args))["ok"] is False
+    guarded = build_hub_mcp(client=core, resolve_write=lambda *_: None)
+    assert not _payload(await guarded.call_tool("memory_delete", {"memory_id": "m-current"}))["ok"]
+    assert not core.calls
 
 
 async def test_conversation_search_and_status() -> None:
@@ -355,7 +373,7 @@ async def test_core_http_error_is_a_readable_tool_result() -> None:
         server = build_hub_mcp(client=client)
         body = _payload(
             await server.call_tool(
-                "memory_get", {"memory_id": "gone"}
+                "memory_update", {"memory_id": "gone", "content": "新内容"}
             )
         )
     assert body["ok"] is False
@@ -440,7 +458,7 @@ class FakeCliCore:
 
     async def write(self, **kwargs):
         self.calls.append((kwargs["mode"], kwargs["target"], kwargs.get("replacement")))
-        return {"status": "done", "result": {"outcome": "saved"}}
+        return {"status": "done", "result": {"outcome": "saved", "changes": [{"memory_id": "m-new"}]}}
 
     async def get_memory(self, memory_id: str) -> dict:
         self.calls.append(("get_memory", memory_id))
@@ -496,6 +514,14 @@ def test_cli_memory_list_json(monkeypatch) -> None:
     assert [row["id"] for row in rows] == ["m-current"]
 
 
+@pytest.mark.parametrize("excluded", [True, False])
+def test_cli_remember_skipped_keeps_receipt_shape(monkeypatch, excluded) -> None:
+    monkeypatch.setattr(cli_hub, "_excluded_at_cwd", lambda _: excluded)
+    out = cli_runner.invoke(cli_main.app, ["remember", "<private>不提交</private>"])
+    assert out.exit_code == 0, out.output
+    assert json.loads(out.output) == {"result": {"skipped": "excluded" if excluded else "private"}}
+
+
 def test_cli_memory_update_and_delete(monkeypatch) -> None:
     core = FakeCliCore()
     monkeypatch.setattr(cli_hub, "make_client", lambda _hub: core)
@@ -503,9 +529,11 @@ def test_cli_memory_update_and_delete(monkeypatch) -> None:
         cli_main.app, ["memory-update", "m-current", "用户鼓励用浏览器验证前端"]
     )
     assert updated.exit_code == 0, updated.output
+    assert json.loads(updated.output)["memory_id"] == "m-new"
     assert json.loads(updated.output)["result"]["outcome"] == "saved"
     deleted = cli_runner.invoke(cli_main.app, ["memory-delete", "m-current"])
     assert deleted.exit_code == 0, deleted.output
+    assert json.loads(deleted.output)["success"] is True
     assert json.loads(deleted.output)["result"]["outcome"] == "saved"
     assert core.calls == [
         ("correct", "m-current", "用户鼓励用浏览器验证前端"),

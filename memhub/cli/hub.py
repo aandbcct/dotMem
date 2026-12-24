@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Hub CLI, registered as top-level `memhub` commands (there is no `memhub hub` subcommand).
 
-多端连接同一档案服务。
+支持直连同一服务，也支持本机服务之间同步基础记忆。
 """
 
 from __future__ import annotations
@@ -25,14 +25,16 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from statistics import median
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import httpx
 import typer
 from pydantic import ValidationError
 
+from memhub.config import Settings
 from memhub.hub import hosts as hub_hosts
 from memhub.hub import service as hub_service
+from memhub.hub import sync as hub_sync
 from memhub.hub.browse import (
     canonical_workspace,
     current_rows,
@@ -42,12 +44,15 @@ from memhub.hub.browse import (
 from memhub.hub.client import HubClient
 from memhub.hub.config import (
     CursorStore,
+    SyncConfig,
+    clear_sync_config,
     format_time,
     hub_root,
     hub_settings,
     load_sync_config,
     resolve_hub_config,
     runtime_status,
+    save_sync_config,
 )
 from memhub.hub.redact import sanitize_text
 from memhub.hub.sources import in_wiki_directory
@@ -66,7 +71,7 @@ from memhub.tool_output import (
     clip,
 )
 
-hub_app = typer.Typer(help="MemHub：多端直连同一 Hub 共享个人记忆")
+hub_app = typer.Typer(help="MemHub：本机共享记忆，支持设备间同步或多端直连同一 Hub")
 HubDir = typer.Option(None, "--hub-dir", help="Hub 根目录（默认 ~/.memhub）")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 # Hosts whose hook payload carries the turn itself (prompt on submit, answer on stop),
@@ -153,17 +158,177 @@ def _spawn_detached(argv: list[str], log_path: Path) -> None:
         )
 
 
-@hub_app.command("connect", hidden=True)
-@hub_app.command("sync", hidden=True)
-@hub_app.command("disconnect", hidden=True)
-@hub_app.command("relay", hidden=True)
-def replication_removed(
-    args: list[str] = typer.Argument(None),
+def _validate_base_url(base_url: str) -> str:
+    value = base_url.rstrip("/")
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise typer.BadParameter("URL must be an absolute http(s) URL")
+    if parsed.scheme != "https" and parsed.hostname not in LOOPBACK_HOSTS:
+        raise typer.BadParameter(
+            "a remote Core must be reached over HTTPS; use `connect ssh` otherwise"
+        )
+    return value
+
+
+SYNC_KINDS = ("dir", "git", "http", "ssh")
+
+
+def _sync_config(
+    kind: str, target: str, *, api_key: str, ssh_arg: list[str], remote_command: str
+) -> SyncConfig:
+    if kind == "dir":
+        path = Path(target).expanduser().resolve()
+        return SyncConfig(kind="dir", target=str(path))
+    if kind == "git":
+        return SyncConfig(kind="git", target=target)
+    if kind == "http":
+        if not api_key:
+            raise typer.BadParameter("connect http needs --api-key (the server's runtime-token)")
+        return SyncConfig(kind="http", target=_validate_base_url(target), api_key=api_key)
+    if kind == "ssh":
+        return SyncConfig(
+            kind="ssh", target=target, ssh_args=list(ssh_arg), remote_command=remote_command
+        )
+    raise typer.BadParameter(f"unknown kind {kind!r}; choose from {', '.join(SYNC_KINDS)}")
+
+
+def _check_target(cfg: SyncConfig, hub_dir: str | None) -> None:
+    """Reach the target once before saving it, so a typo fails here, not silently later."""
+    if cfg.kind == "dir":
+        Path(cfg.target).mkdir(parents=True, exist_ok=True)
+        return
+    if cfg.kind == "git":
+        result = subprocess.run(
+            ["git", "ls-remote", cfg.target], capture_output=True, text=True, timeout=120
+        )
+        if result.returncode != 0:
+            raise typer.BadParameter(f"cannot reach {cfg.target}: {result.stderr.strip()}")
+        return
+    settings = hub_settings(hub_dir)
+    try:
+        hub_sync.make_backend(cfg, hub_dir).open(
+            {"model": settings.embed_model, "dim": settings.embed_dim}, ""
+        )
+    except hub_sync.SyncError as exc:
+        hint = (
+            " Is `memhub install-service` running there, and does `ssh` "
+            "reach it without a password prompt?"
+            if cfg.kind == "ssh"
+            else ""
+        )
+        raise typer.BadParameter(f"{exc}.{hint}") from exc
+
+
+async def _local_core(hub_dir: str | None, method: str, path: str) -> dict[str, Any] | None:
+    """Call the Core on this machine; None when it is not running."""
+    if runtime_status(hub_dir) is None:
+        return None
+    try:
+        async with HubClient.from_config(hub_dir, local_only=True) as client:
+            return await client.relay(method, path)
+    except httpx.TransportError:
+        return None
+
+
+@hub_app.command("connect")
+def hub_connect(
+    kind: str = typer.Argument(..., help="dir | git | http | ssh"),
+    target: str = typer.Argument(
+        ...,
+        help="dir: 同步文件夹（iCloud Drive / Dropbox / Syncthing / NAS）；"
+        "git: 仓库地址；http: 远端 Core 的 https URL；ssh: user@server 或 ~/.ssh/config 的 Host",
+    ),
+    api_key: str = typer.Option("", "--api-key", help="http：远端 Core 的 runtime-token"),
+    ssh_arg: list[str] = typer.Option(
+        [], "--ssh-arg", help="ssh：透传给 ssh 的参数，可重复，如 --ssh-arg=-p --ssh-arg=2222"
+    ),
+    remote_command: str = typer.Option(
+        "memhub", "--remote-command", help="ssh：服务器上运行 memhub 的命令"
+    ),
     hub_dir: str | None = HubDir,
-    api_key: str = typer.Option("", "--api-key"),
-    compact: bool = typer.Option(False, "--compact"),
 ) -> None:
-    raise typer.BadParameter("共享档案不支持日志复制或 /v1/hub/log/，请通过 HTTPS 直连同一 Hub")
+    """让本机记忆与其它设备同步。记忆始终在本机检索；同步只交换变更日志。"""
+    cfg = _sync_config(
+        kind, target, api_key=api_key, ssh_arg=ssh_arg, remote_command=remote_command
+    )
+    _check_target(cfg, hub_dir)
+    save_sync_config(cfg, hub_dir)
+
+    async def apply() -> dict[str, Any] | None:
+        if await _local_core(hub_dir, "POST", "/v1/hub/sync/reload") is None:
+            return None
+        try:
+            async with HubClient.from_config(hub_dir, local_only=True) as client:
+                return await client.sync()
+        except httpx.HTTPStatusError as exc:
+            return {"error": exc.response.text}
+
+    first = asyncio.run(apply())
+    _echo(
+        {
+            "hub_dir": str(hub_root(hub_dir)),
+            "sync": cfg.public_dict(),
+            "first_sync": first
+            if first is not None
+            else "local Core not running; it syncs when `memhub serve` starts",
+        }
+    )
+
+
+@hub_app.command("disconnect")
+def hub_disconnect(hub_dir: str | None = HubDir) -> None:
+    """停止同步。本机记忆保持不变，同步目标上的数据也不删除。"""
+    previous = load_sync_config(hub_dir)
+    removed = clear_sync_config(hub_dir)
+    asyncio.run(_local_core(hub_dir, "POST", "/v1/hub/sync/reload"))
+    _echo(
+        {
+            "hub_dir": str(hub_root(hub_dir)),
+            "sync_enabled": False,
+            "removed_sync": previous.public_dict() if previous else None,
+            "message": "sync disconnected"
+            if removed
+            else "already disconnected (no sync target was configured)",
+        }
+    )
+
+
+@hub_app.command("sync")
+def hub_sync_now(
+    compact: bool = typer.Option(
+        False,
+        "--compact",
+        help="同时把同步目标上的日志折叠成快照（只在负责 digest 的设备上生效；"
+        "平时日志超过阈值会自动折叠）",
+    ),
+    hub_dir: str | None = HubDir,
+) -> None:
+    """立刻与同步目标交换一次变更（Core 平时会自动同步）。"""
+
+    async def run() -> dict[str, Any]:
+        async with HubClient.from_config(hub_dir, local_only=True) as client:
+            return await client.sync(compact=compact)
+
+    _echo(asyncio.run(run()))
+
+
+@hub_app.command("relay", hidden=True)
+def hub_relay(
+    method: str = typer.Argument(...),
+    path: str = typer.Argument(...),
+    hub_dir: str | None = HubDir,
+) -> None:
+    """`connect ssh` 的服务端入口：把 stdin 的 JSON 请求转给本机 Core。"""
+    if not path.startswith("/v1/hub/log/"):
+        raise typer.BadParameter("relay only serves /v1/hub/log/*")
+    raw = sys.stdin.read()
+    body = json.loads(raw) if raw.strip() else None
+
+    async def run() -> Any:
+        async with HubClient.from_config(hub_dir, local_only=True) as client:
+            return await client.relay(method, path, body)
+
+    typer.echo(json.dumps(asyncio.run(run()), ensure_ascii=False))
 
 
 @hub_app.command("serve")
@@ -1083,16 +1248,11 @@ def build_hub_prompt_context(
     return curated
 
 
-def _recall(payload: dict[str, Any], limit: int, hub_dir: str | None, source: str) -> None:
-    """Answer the host's prompt event with the memories relevant to this prompt."""
-    prompt = sanitize_text(payload.get("prompt", ""), redact=True).strip()
-    workspaces = _hook_workspaces(payload)
-    settings = hub_settings(hub_dir)
-    if not prompt or any(is_excluded_workspace(ws, settings.memhub_excluded_projects)
-                         for ws in [str(Path.cwd()), *workspaces]):
-        return
-    workspace = next(iter(workspaces), None)
-
+def _prompt_memories(
+    payload: dict[str, Any], limit: int, hub_dir: str | None, source: str, prompt: str,
+    workspace: str | None, settings: Settings, locator: str | None,
+) -> str | None:
+    """返回可注入的正文，服务端排除的工作区返回 None。"""
     async def search() -> dict[str, Any]:
         async with make_client(hub_dir) as client:
             return await client.recall(
@@ -1101,7 +1261,7 @@ def _recall(payload: dict[str, Any], limit: int, hub_dir: str | None, source: st
 
     result = asyncio.run(search())
     if result.get("skipped") == "excluded":
-        return
+        return None
     seen_tokens, state_meta = _load_hook_recall_state(hub_dir, source, payload)
     emitted_tokens: set[str] = set()
     canon_ws = canonical_workspace(workspace) or None
@@ -1128,11 +1288,48 @@ def _recall(payload: dict[str, Any], limit: int, hub_dir: str | None, source: st
         project_view_digest=pv_digest,
     )
     _save_hook_recall_state(state_meta, seen_tokens, emitted_tokens)
+    if locator and context:
+        # 只登记实际展示的条目，不能将超出预算的候选视为本人已见。
+        rows = [
+            {"id": row["memory_id"], "use": row.get("use", "normal")}
+            for group in ("normal", "profile", "proactive", "procedures")
+            for row in (result.get("memories") or {}).get(group) or []
+            if row.get("memory_id") and any(
+                _item_dedup_token(row, prefix=prefix) in emitted_tokens for prefix in ("full", "proc-idx")
+            )
+        ]
+        with CursorStore(hub_dir) as cursors:
+            cursors.observe(locator, rows)
+    return context
+
+
+def _recall(payload: dict[str, Any], limit: int, hub_dir: str | None, source: str) -> None:
+    """提交时召回一次，将本轮来源定位和记忆合并为一份宿主响应。"""
+    prompt = sanitize_text(payload.get("prompt", ""), redact=True).strip()
+    workspaces = _hook_workspaces(payload)
+    settings = hub_settings(hub_dir)
+    if not prompt or any(is_excluded_workspace(ws, settings.memhub_excluded_projects)
+                         for ws in [str(Path.cwd()), *workspaces]):
+        return
+    locator = None
+    if source in TRANSCRIPT_HOSTS:
+        with _hook_errors_logged(hub_dir, f"register {source}"):
+            locator = asyncio.run(register_prompt(source, payload, hub_dir))
+    context = ""
+    with _hook_errors_logged(hub_dir, f"recall {source}"):
+        context = _prompt_memories(payload, limit, hub_dir, source, prompt,
+                                   next(iter(workspaces), None), settings, locator)
+    if context is None:
+        return
     output: dict[str, Any] = {}
     if source == "claude-code" and settings.hub_privacy_hint:
         output["systemMessage"] = "用 <private>…</private> 排除片段；包住整条提问则不记本轮。"
+    if locator:
+        context = f"MemHub 本轮工具定位号 locator={locator}，仅供本轮工具使用。" + (
+            f"\n{context}" if context else ""
+        )
     if context:
-        # Tagged so strip_memory_injection drops it if a host echoes it back.
+        # 宿主回显注入内容时，定位号也要随记忆一起清除。
         context = f"<relevant-memories>\n{context}\n</relevant-memories>"
         if source in PLAIN_CONTEXT_SOURCES:
             typer.echo(context)
@@ -1164,10 +1361,10 @@ def _is_prompt_event(payload: dict[str, Any]) -> bool:
 @hub_app.command("hook")
 def hub_hook(
     source: str = typer.Argument(..., help=f"{' | '.join(HOOK_SOURCES)}"),
-    limit: int = typer.Option(8, "--limit", hidden=True),
+    limit: int = typer.Option(8, "--limit", help="提交提示时自动召回的记忆条数"),
     hub_dir: str | None = HubDir,
 ) -> None:
-    """提交前只登记本轮定位，结束后后台采集。"""
+    """提交时自动召回并登记可用的消息来源，结束后后台采集。"""
     with _hook_errors_logged(hub_dir, f"hook {source}"):
         payload = json.loads(sys.stdin.read() or "{}")
         if _other_host(source, payload):
@@ -1175,16 +1372,7 @@ def hub_hook(
         if _is_prompt_event(payload):
             if source in INLINE_SOURCES:
                 _stash_prompt(payload, hub_dir, source)
-            elif source in TRANSCRIPT_HOSTS and not _excluded_at_cwd(hub_dir, *_hook_workspaces(payload)):
-                locator = asyncio.run(register_prompt(source, payload, hub_dir))
-                if locator:
-                    output = {"hookSpecificOutput": {
-                        "hookEventName": "UserPromptSubmit",
-                        "additionalContext": f"MemHub 本轮工具定位号 locator={locator}，仅供本轮工具使用。",
-                    }}
-                    if source == "claude-code" and hub_settings(hub_dir).hub_privacy_hint:
-                        output["systemMessage"] = "用 <private>…</private> 排除片段；包住整条提问则不记本轮。"
-                    typer.echo(json.dumps(output, ensure_ascii=False))
+            _recall(payload, limit, hub_dir, source)
         elif source in INLINE_SOURCES:
             _capture_inline(source, payload, hub_dir)
         else:
@@ -1227,7 +1415,8 @@ def hub_recall(
         async def fetch_source() -> dict[str, Any]:
             async with make_client(hub_dir) as client:
                 return await client.get_conversation(
-                    target_id, purpose=purpose, context_turns=max(0, min(context_turns, CONTEXT_MAX_TURNS)),
+                    target_id, context_turns=max(0, min(context_turns, CONTEXT_MAX_TURNS)),
+                    **({"purpose": purpose} if purpose != "auto" else {}),
                     **({"span": span} if span else {}),
                 )
 
@@ -1352,12 +1541,11 @@ def hub_memory_get(
 
 
 def _personal_write(hub_dir: str | None, mode: str, content: str, retry: str, **fields: Any) -> None:
-    if _excluded_at_cwd(hub_dir):
-        _echo({"skipped": "excluded"})
-        return
     content = sanitize_text(content, redact=True)
-    if not content.strip():
-        _echo({"skipped": "private"})
+    excluded = _excluded_at_cwd(hub_dir)
+    if excluded or not content.strip():
+        skipped = {"skipped": "excluded" if excluded else "private"}
+        _echo({"result": skipped} if mode == "remember" else skipped)
         return
     if mode == "correct":
         fields["replacement"] = content
@@ -1383,7 +1571,14 @@ def _personal_write(hub_dir: str | None, mode: str, content: str, retry: str, **
                 typer.echo(f"未确认结果，请用 write-status 查询或原命令加 --retry {request_id}", err=True)
                 raise typer.Exit(1) from exc
 
-    _echo(asyncio.run(submit()))
+    receipt = asyncio.run(submit())
+    if mode in ("correct", "archive"):
+        # 原命令行脚本读取顶层结果，新调用方仍可凭原请求号查详细回执。
+        result = receipt.get("result") or {}
+        receipt["success"] = result.get("outcome") == "saved"
+        if receipt["success"] and mode == "correct":
+            receipt["memory_id"] = result["changes"][0]["memory_id"]
+    _echo(receipt)
 
 
 @hub_app.command("files")
@@ -1814,10 +2009,20 @@ def run_doctor(hub_dir: str | Path | None = None) -> dict[str, Any]:
             }
         )
     else:
-        checks.append({
-            "name": "Sync target", "status": "fail", "required": False,
-            "detail": "检测到旧 hub.json，请先离线盘点，再改为直连同一 Hub",
-        })
+        sync_info = (remote_status or {}).get("sync") or {}
+        sync_err = sync_info.get("last_error")
+        checks.append(
+            {
+                "name": "Sync target",
+                "status": "warn" if sync_err else "ok",
+                "detail": (
+                    f"{sync_cfg.kind} ({sync_cfg.target}) — error: {sync_err} — run `memhub sync`"
+                    if sync_err
+                    else f"{sync_cfg.kind} ({sync_cfg.target})"
+                ),
+                "required": False,
+            }
+        )
 
     # 5. Detected AI hosts and wiring status.
     detected = hub_hosts.detect_installed_hosts()

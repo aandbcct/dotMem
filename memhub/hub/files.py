@@ -153,7 +153,7 @@ def _register(vector, root, payload):
 def _metadata(db, version):
     row = db.execute("SELECT metadata FROM file_versions WHERE version=?", (version,)).fetchone()
     if not row:
-        raise HTTPException(404, "file version not found")
+        raise HTTPException(404, "本机 Hub 没有此版本的原件，请到保存原件的 Hub 查看")
     return json.loads(row[0])
 
 

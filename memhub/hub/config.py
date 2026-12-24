@@ -1,5 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Hub 的运行回执、直连目标与扫描游标。旧同步配置仅用于识别和盘点。"""
+"""
+@author:XuMing(xuming624@qq.com)
+@description: 本机 Hub 的运行回执、设备同步目标、扫描游标和服务地址。
+
+普通客户端可配置远端直连。本机服务读取 hub.json，按需与其他设备同步基础记忆。
+"""
 from __future__ import annotations
 
 import asyncio
@@ -31,7 +36,7 @@ def format_time(ts: float | int | str | None) -> str | None:
 
 @dataclass
 class HubConfig:
-    """Endpoint of the Core on this machine (from ``runtime.json``)."""
+    """客户端选定的本机或远端 Hub。"""
 
     base_url: str = ""
     api_key: str = ""
@@ -87,8 +92,6 @@ def _token_path(hub_dir: str | Path | None) -> Path:
 
 def save_sync_config(cfg: SyncConfig, hub_dir: str | Path | None = None) -> Path:
     path = _config_path(hub_dir)
-    if (path.parent / "shared-memory.json").exists():
-        raise RuntimeError("共享档案不支持日志复制，请直连同一 Hub")
     tmp = path.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -172,11 +175,12 @@ def unpublish_runtime(
         path.unlink()
 
 
-def resolve_hub_config(hub_dir: str | Path | None = None) -> HubConfig:
+def resolve_hub_config(hub_dir: str | Path | None = None, *, local_only: bool = False) -> HubConfig:
     """明确设置的远端优先，否则使用本机发布的地址及身份。"""
     names = ("MEMHUB_HUB_URL", "MEMHUB_HUB_API_KEY", "MEMHUB_HUB_INSTANCE_ID")
     app_id = hub_settings(hub_dir).default_app_id
-    if any(key in os.environ for key in names):
+    # 同步命令只管理本机服务，不能跟随普通客户端的远端地址。
+    if not local_only and any(key in os.environ for key in names):
         url, token, instance = (os.environ.get(key, "").strip() for key in names)
         if not (url and token and instance):
             raise RuntimeError("远端 Hub 必须同时配置 " + ", ".join(names))

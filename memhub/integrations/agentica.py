@@ -256,7 +256,10 @@ class MemHubWorkspace:
         self._last_recall = self._build_entries(kept)
         return self._format_recall(kept, query, header="## Memory")
 
-    async def get_relevant_experiences(self, query: str = "", limit: int = 5) -> str:
+    async def get_relevant_experiences(
+        self, query: str = "", limit: int = 3, session_id: Optional[str] = None
+    ) -> str:
+        # 会话号用于原生快照，MemHub 的长期记忆仍按用户和应用跨会话检索。
         if not self._use_experiences or not query:
             return ""
         items = await self._search(query, limit)
@@ -405,8 +408,16 @@ class MemHubWorkspace:
     def agents_md_digest(self) -> str:
         return self._ws.agents_md_digest()
 
-    async def freeze_snapshots(self, query: str = "") -> None:
-        await self._ws.freeze_snapshots(query=query)
+    async def freeze_snapshots(
+        self, query: str = "", experience_limit: int = 3, session_id: Optional[str] = None
+    ) -> None:
+        # 旧版工作区只接受 query，普通调用保留原来的参数形式。
+        if session_id is None and experience_limit == 3:
+            await self._ws.freeze_snapshots(query=query)
+        else:
+            await self._ws.freeze_snapshots(
+                query=query, experience_limit=experience_limit, session_id=session_id
+            )
 
     def get_frozen_context(self) -> Optional[str]:
         return self._ws.get_frozen_context()
@@ -473,8 +484,10 @@ class MemHubWorkspace:
     def write_user_agents_md(self, content: str):
         return self._ws.write_user_agents_md(content)
 
-    def get_frozen_experiences(self) -> Optional[str]:
-        return self._ws.get_frozen_experiences()
+    def get_frozen_experiences(self, session_id: Optional[str] = None) -> Optional[str]:
+        if session_id is None:
+            return self._ws.get_frozen_experiences()
+        return self._ws.get_frozen_experiences(session_id=session_id)
 
     def search_memory(self, query: str, limit: int = 5, min_score: float = 0.1) -> list:
         return self._ws.search_memory(query=query, limit=limit, min_score=min_score)

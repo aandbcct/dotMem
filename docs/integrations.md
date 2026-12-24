@@ -1,6 +1,8 @@
 # 生态集成
 
-memhub 可以接进你已经在用的 Agent 框架和 AI 工具。接入同一 Hub 的可信客户端可跨工具共享个人档案。独立 SDK、独立 MCP 和框架插件使用各自配置的存储，不能直写 Hub 数据目录。
+**本仓接入说明**　先按[部署说明](memhub-server.md#首次启动)安装本仓。各主机可以同步基础记忆，或让可信工具直连同一 Hub。独立 SDK、独立 MCP 和框架插件使用各自配置的存储，不能直写 Hub 数据目录。
+
+memhub 可以接进你已经在用的 Agent 框架和 AI 工具。所有集成共用同一个记忆库，同一个 `user_id` 在哪个工具里写下的记忆，其他工具都能读到。
 
 | 你在用 | 推荐方式 | 效果 |
 |---|---|---|
@@ -16,16 +18,37 @@ memhub 可以接进你已经在用的 Agent 框架和 AI 工具。接入同一 H
 
 ### Agentica
 
-#### 方式一：Agentica CLI（Hub MCP + Hook）
+#### 方式一：Agentica CLI（MemHub MCP + Hook + 私有 Git 同步，推荐）
 
-按[部署说明](memhub-server.md)安装本仓并启动或直连一个个人 Hub。激活客户端环境后执行：
+日常使用 `agentica` 命令行写代码时，直接通过 MemHub 接入，无需写任何 Python 代码：
 
 ```bash
+pip install "memhub[all]"
+
+# 1. 启动本机常驻记忆服务（模型 key 配在 ~/.memhub/config.yaml）
+memhub install-service
+
+# 2. 一键把 memhub 接入 agentica CLI
 memhub install-host agentica
-memhub scan --source agentica  # 可选，仅导入已授权的历史会话
+
+# 3. 导入过往的 agentica 会话记录（可选）
+memhub scan --source agentica
+
+# 4. 关联到你的 GitHub 私有仓库，自动备份与跨机同步（可选）
+memhub connect git git@github.com:<你的用户名>/my-vibecoding-memory.git
+
+# 5. 在浏览器中按项目浏览、搜索、编辑、删除记忆（可选）
+memhub ui
 ```
 
-安装器提供 Hub MCP 查询和采集钩子。查询由模型按需发起，提问阶段不会无条件注入召回结果。已完成轮次在后台提交到同一 Hub。撤销接入用 `memhub uninstall-host agentica`。
+> 卸载：停止并移除开机自启服务用 `memhub uninstall-service`，移除写入 `agentica` 的 MCP / Hook 配置用 `memhub uninstall-host agentica`。
+
+`install-host agentica` 会在保留你原有配置注释的前提下，自动完成两处集成：
+
+- **MCP 工具（`~/.agentica/mcp.json`）**：挂载 `memhub` MCP 服务，提供 `memory_search`、`memory_add`、`memory_list`、`memory_update`、`memory_delete`、`conversation_search`、`memory_status`，覆盖查询、记住、改掉和忘掉约定。
+- **自动召回与采集 Hook（`~/.agentica/config.yaml`）**：
+  - 一个消费者 `memhub`（`memhub hook agentica`），按事件分派。`UserPromptSubmit`：每轮提问前从本机库毫秒级召回画像、事实与 `[procedure]` 工程排障经验，以 `<relevant-memories>` 注入（与 Agentica 内置的 `<memory_recall>` / `<session_recall>` 并存）。
+  - `run.completed` / `session.ended`：每轮结束后台采集用户请求、最终回答与工具调用涉及的文件路径（工具输出不采集），沉淀记忆并在后台同步到你的私有 Git 仓库。
 
 #### 方式二：Agentica Python SDK（`MemHubWorkspace`）
 

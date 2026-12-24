@@ -151,7 +151,7 @@ async def test_sdk_cannot_reopen_hub(tmp_path, fake_embed, fake_llm, fake_jev):
     await independent.aclose()
 
 
-async def test_preset_instance_rejects_new_token_and_old_sync(tmp_path, monkeypatch, fake_embed, fake_llm, fake_jev):
+async def test_preset_instance_rejects_new_token_and_keeps_sync(tmp_path, monkeypatch, fake_embed, fake_llm, fake_jev):
     monkeypatch.setenv("MEMHUB_HUB_INSTANCE_ID", "preset")
     core = MemoryClient(storage_dir=str(tmp_path / "store"), mode="system1",
                         embed=fake_embed, llm=fake_llm, jev=fake_jev)
@@ -165,10 +165,11 @@ async def test_preset_instance_rejects_new_token_and_old_sync(tmp_path, monkeypa
             async with wrong.router.lifespan_context(wrong):
                 pytest.fail("不能覆盖原密钥")
         assert (tmp_path / "runtime-token").read_text().strip() == "synthetic"
-        (tmp_path / "hub.json").write_text('{"sync":{"kind":"dir","target":"old"}}')
-        with pytest.raises(RuntimeError, match="inventory"):
-            async with app.router.lifespan_context(app):
-                pytest.fail("不能继续复制旧设备日志")
+        target = tmp_path / "cloud"
+        (tmp_path / "hub.json").write_text(json.dumps({"sync": {"kind": "dir", "target": str(target)}}))
+        async with app.router.lifespan_context(app):
+            assert app.state.syncer.cfg.target == str(target)
+            await app.state.syncer.run_once()
         assert not (tmp_path / "runtime.json").exists()
     finally:
         await core.aclose()

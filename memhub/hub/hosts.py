@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 @author:XuMing(xuming624@qq.com)
-@description: 为各宿主安装 MCP、按需检索说明和对话采集钩子。
+@description: 为各宿主安装 MCP、按需检索说明和自动召回、采集钩子。
 
 Every host file is edited in place, keeping all other entries; the first edit
 leaves ``<file>.memhub-hub.bak``. YAML hosts are rewritten round-trip, so the
@@ -561,7 +561,7 @@ class AgenticaHooks:
 
 class ClaudeStyleHooks:
     """Claude Code ``settings.json`` / Codex ``hooks.json`` / Qoder ``settings.json``:
-    录入前仅登记定位号，Stop 后采集。"""
+    提交时召回并登记可用的来源，Stop 后采集。"""
 
     @staticmethod
     def _ours(entry: dict) -> bool:

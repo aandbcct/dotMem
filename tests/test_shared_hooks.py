@@ -7,6 +7,7 @@ import pytest
 from typer.testing import CliRunner
 
 from memhub.cli import hub as cli
+from memhub.client import strip_memory_injection
 from memhub.hub.config import CursorStore
 from memhub.hub.intake import HubWriteRequest
 from memhub.hub.mcp import build_hub_mcp
@@ -104,17 +105,36 @@ async def test_exact_input_and_full_turn_share_origin_with_mcp(tmp_path, host):
 
 
 @pytest.mark.parametrize("host", ["claude-code", "codex"])
-def test_prompt_hook_records_only_locator_without_core(tmp_path, host, monkeypatch):
+@pytest.mark.parametrize("online", [True, False])
+def test_prompt_hook_recalls_once_and_keeps_locator(tmp_path, host, online, monkeypatch):
     path = tmp_path / "s.jsonl"
-    append(path, row(host, "user", "本轮别查", 2))
-    monkeypatch.setattr(cli, "make_client", lambda *_: pytest.fail("输入前不读 Hub"))
-    reply = CliRunner().invoke(cli.hub_app, ["hook", host, "--hub-dir", str(tmp_path)],
+    append(path, row(host, "user", "项目进展", 2))
+    calls = []
+
+    async def respond(request):
+        calls.append(json.loads(request.content))
+        if not online:
+            raise httpx.ConnectError("隔离实例离线")
+        return httpx.Response(200, json={"memories": {"normal": [
+            {"memory_id": "first", "category": "fact", "content": "已经完成联调", "score": 1.0},
+            {"memory_id": "second", "category": "fact", "content": "超长材料" * 600, "score": 0.7},
+        ]}, "conversations": []})
+
+    monkeypatch.setattr(cli, "make_client", lambda _: cli.HubClient(
+        base_url="http://fixture", api_key="fixture", transport=httpx.MockTransport(respond)))
+    reply = CliRunner().invoke(cli.hub_app, ["hook", host, "--limit", "2", "--hub-dir", str(tmp_path)],
                                input=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s",
-                                                 "prompt": "本轮别查", "transcript_path": str(path)}))
+                                                 "prompt": "项目进展", "transcript_path": str(path)}))
     assert reply.exit_code == 0, reply.exception
+    assert len(calls) == 1 and calls[0]["query"] == "项目进展" and calls[0]["limit"] == 2
     extra = json.loads(reply.output)["hookSpecificOutput"]["additionalContext"]
-    assert "locator=" in extra and "本轮别查" not in extra
-    assert "本轮别查".encode() not in (tmp_path / "cursors.db").read_bytes()
+    assert extra.count("locator=") == 1 and "项目进展" not in extra
+    assert strip_memory_injection(extra + "\n后续问题") == "后续问题"
+    assert ("已经完成联调" in extra) == online
+    assert "超长材料" not in extra
+    with CursorStore(tmp_path) as cursors:
+        assert cursors.seen(host, "s") == ({"first": "normal"} if online else {})
+    assert "项目进展".encode() not in (tmp_path / "cursors.db").read_bytes()
 
 
 async def test_hook_before_append_repeated_quote_parallel_sessions_and_known_versions(tmp_path):
@@ -272,3 +292,15 @@ async def test_tool_after_commentary_without_final_answer(tmp_path):
     with CursorStore(tmp_path) as cursors:
         assert await scan_file(writer, source=host, path=path, cursors=cursors, complete=True) == 1
     assert [m["content"] for m in writer.sent[0]["messages"]] == ["查一个项目"]
+
+
+@pytest.mark.parametrize("host", ["codex", "claude-code"])
+async def test_idle_turn_with_id_waits_for_final(tmp_path, host):
+    path = tmp_path / "session.jsonl"
+    append(path, row(host, "user", "查进度", 1), row(host, "assistant", "正在查询", 2))
+    writer = Writer()
+    with CursorStore(tmp_path) as cursors:
+        assert await scan_file(writer, source=host, path=path, cursors=cursors, idle_seconds=0) == 0
+        append(path, row(host, "assistant", "已完成", 3, final=True))
+        assert await scan_file(writer, source=host, path=path, cursors=cursors, idle_seconds=0) == 1
+    assert [m["content"] for m in writer.sent[0]["messages"]] == ["查进度", "已完成"]

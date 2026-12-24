@@ -1787,7 +1787,10 @@ async def scan_file(
             turns, stop = _dsh_turns(messages, reached)
         else:
             turns, open_turn = build_turns(messages)
-            ended = complete or (not shared and time.time() - path.stat().st_mtime >= idle_seconds)
+            # 旧日志没有轮号和结束事件，沿用静默收尾。带轮号的消息仍须等明确结束。
+            legacy_answer = (open_turn and open_turn.answer and not open_turn.answer.turn_id
+                             and not any(m.turn_id for m in open_turn.inputs))
+            ended = complete or ((not shared or legacy_answer) and time.time() - path.stat().st_mtime >= idle_seconds)
             if open_turn and ended and (shared or open_turn.assistant or skip(open_turn)):
                 turns.append(open_turn)
                 open_turn = None

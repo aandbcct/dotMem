@@ -65,6 +65,32 @@ async def test_visible_history_recovery_and_correction(hub, fake_llm):
     assert (await hub.get_memory(first, view="current"))["memory_id"] == last
 
 
+async def test_plain_mcp_and_http_share_version_history(hub, fake_llm, tmp_path):
+    pytest.importorskip("mcp.server.mcpserver")
+    text = "青禾周五试用。"
+    fake_llm.responses["extract"] = {"facts": [dict(content=text, speaker="user", quote=text)]}
+    first = (await submit(hub, "remember", text))["changes"][0]["memory_id"]
+    requests = []
+
+    async def record(request):
+        requests.append((request.method, request.url.path))
+
+    hub._http.event_hooks["request"].append(record)
+    server = build_hub_mcp(client=hub, hub_dir=tmp_path)
+    edit = await server.call_tool("memory_update", {"memory_id": first, "content": "青禾周六试用。"})
+    current = json.loads(edit.content[0].text)["memory_id"]
+    assert requests == [("PUT", f"/v1/hub/memories/{first}")]
+    assert current != first and (await hub.get_memory(first, view="current"))["memory_id"] == current
+    stale = await server.call_tool("memory_update", {"memory_id": first, "content": "周日"})
+    assert not json.loads(stale.content[0].text)["ok"]
+    assert (await hub.get_memory(current))["content"] == "青禾周六试用。"
+    archived = await server.call_tool("memory_delete", {"memory_id": current})
+    assert json.loads(archived.content[0].text)["ok"]
+    assert requests[-1] == ("DELETE", f"/v1/hub/memories/{current}")
+    assert (await hub.get_memory(current, purpose="history"))["use"] == "archived"
+    assert (await hub.get_memory(first, purpose="history"))["content"] == text
+
+
 async def test_project_single_support_relink_and_archive(hub, fake_llm):
     text = "青禾是本人的个人助理项目。"
     fake_llm.responses["extract"] = {"facts": [dict(

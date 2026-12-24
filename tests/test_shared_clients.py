@@ -102,6 +102,14 @@ async def test_cli_mcp_same_hub(home, monkeypatch):
     dirs = [home / "端一", home / "端二"]
     for directory in dirs:
         directory.mkdir()
+    # 先安装钩子、再首次启动服务时，客户端可能已经生成游标与锁。
+    transcript = home / "s.jsonl"
+    transcript.touch()
+    prompt = json.dumps({"prompt": "青禾周五试用。", "session_id": "s",
+                         "hook_event_name": "UserPromptSubmit", "transcript_path": str(transcript)})
+    hook = ["hook", "codex", "--hub-dir", str(root)]
+    offline = await asyncio.to_thread(CliRunner().invoke, hub_app, hook, input=prompt)
+    assert offline.exit_code == 0 and (root / "cursors.db").exists()
     process, url = _serve(root, "synthetic-key")
     try:
         deadline = time.monotonic() + 90
@@ -123,6 +131,9 @@ async def test_cli_mcp_same_hub(home, monkeypatch):
         saved = await asyncio.to_thread(cli, "remember", "青禾周五试用。")
         assert saved["result"]["outcome"] == "saved", saved
         first = saved["result"]["changes"][0]["memory_id"]
+        automatic = await asyncio.to_thread(CliRunner().invoke, hub_app, hook, input=prompt)
+        context = json.loads(automatic.output)["hookSpecificOutput"]["additionalContext"]
+        assert "青禾周五试用" in context and "locator=" in context
         assert await asyncio.to_thread(cli, "write-status", saved["request_id"]) == saved
         assert await asyncio.to_thread(cli, "remember", "青禾周五试用。", "--retry", saved["request_id"]) == saved
         other = await asyncio.to_thread(cli, "remember", "设备采购已经完成。")
@@ -159,8 +170,27 @@ async def test_cli_mcp_same_hub(home, monkeypatch):
             assert reason["conversations"][0]["content"] == "改到周六"
         clash = await asyncio.to_thread(cli, "memory-update", first, "青禾周日试用。")
         assert clash["result"]["outcome"] == "conflict"
+        assert clash["success"] is False
         archive = await asyncio.to_thread(cli, "memory-delete", current["memory_id"])
-        assert archive["result"]["outcome"] == "saved"
+        assert archive["result"]["outcome"] == "saved" and archive["success"] is True
+
+        # 普通读写可直连远端，同步控制和 SSH 转发仍只访问本机的运行地址。
+        with monkeypatch.context() as env:
+            env.setenv("MEMHUB_HUB_URL", "http://127.0.0.1:1")
+            env.setenv("MEMHUB_HUB_API_KEY", "different")
+            env.setenv("MEMHUB_HUB_INSTANCE_ID", "other")
+            assert resolve_hub_config(root).instance_id == "other"
+            target = home / "合成同步目录"
+            connected = await asyncio.to_thread(cli, "connect", "dir", str(target))
+            assert connected["first_sync"]["pushed"] > 0
+            heads = await asyncio.to_thread(cli, "relay", "GET", "/v1/hub/log/heads")
+            assert heads["heads"][heads["origin"]] > 0
+            synced = await asyncio.to_thread(cli, "sync", "--compact")
+            assert synced["compacted"]
+            assert (await asyncio.to_thread(cli, "disconnect"))["sync_enabled"] is False
+        async with HubClient.from_config(root) as local_client:
+            assert (await local_client.status())["sync"] is None
+            assert (await local_client.get_memory(second))["content"] == "设备采购已经完成。"
     finally:
         if process.poll() is None:
             process.kill()

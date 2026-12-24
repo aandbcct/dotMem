@@ -8,7 +8,7 @@
 
 <p align="center">
   <b>跨 18 种 AI 工具共享的本地个人记忆中枢 &amp; Python 记忆 SDK</b><br />
-  让 Claude Code、Codex、Cursor、Agentica、OpenClaw 等共用同一份<b>会版本演化、懂代码经验、可多端直连</b>的长期记忆。<br />
+  让 Claude Code、Codex、Cursor、Agentica、OpenClaw 等共用同一份<b>会版本演化、懂代码经验、可 Git 同步</b>的长期记忆。<br />
   <sub>100% 开源本地运行 · 零账号零遥测 · LoCoMo / LongMemEval-S / PersonaMem-v2 同场第一 · 线上过期回答 −79.8%</sub>
 </p>
 
@@ -48,7 +48,7 @@ https://github.com/user-attachments/assets/1fba5e03-219d-414e-8c96-8e63a11200fd
 |---|---|---|---|
 | **记忆机制** | **版本演化记忆**：新结论自动替代旧说法，保留历史链 | 追加式工具观察日志，新旧结论并存累积 | 通用对话片段增删改，缺版本链与时效边界 |
 | **Coding 能力** | **沉淀排障方案 + 项目红线常驻**，自动检测文件/分支变动 | 记录文件读写与命令摘要 | 纯文本片段，无代码轨迹与分支感知 |
-| **冷启动与跨端** | **`memhub scan` 一键导入 18 种工具历史**；多个客户端直连同一 Hub | 安装后新会话起记；云同步绑定官方账号 | 需手写脚本导入；多端依赖云端或自建服务 |
+| **冷启动与跨端** | **`memhub scan` 一键导入 18 种工具历史**；私有 Git / 网盘免服同步 | 安装后新会话起记；云同步绑定官方账号 | 需手写脚本导入；多端依赖云端或自建服务 |
 | **隐私与实测表现** | **100% 本地优先、无账号无遥测**；3 项公开基准全第一，线上过期回答 **−79.8%** | 默认引导云端试用与遥测（可关）；无公开记忆评测 | LoCoMo 69.61（vs **80.84**） |
 
 ### 核心优势
@@ -64,47 +64,62 @@ https://github.com/user-attachments/assets/1fba5e03-219d-414e-8c96-8e63a11200fd
 
 ### 1. 安装并接入本机 AI 工具
 
-从本仓安装，先按[部署说明](docs/memhub-server.md)配置模型和独占的新数据目录。Linux 使用项目虚拟环境，Windows 使用 `.venv\Scripts\python.exe` 和 `.venv\Scripts\memhub.exe`。
+**使用本仓版本**　先按[部署说明](docs/memhub-server.md#首次启动)从源码安装，再接入本机工具。Windows 使用项目虚拟环境里的 `memhub.exe serve`。下方的包安装命令用于上游发行版。
+
+同一台电脑上的工具默认共享本机 Hub。多台电脑可以按下文同步基础记忆，也可以[直连已有 Hub](docs/memhub-server.md#多客户端连接)，共用原件和完整档案。提问 Hook 会自动召回，只需按需调用时可单独配置 Hub MCP。
 
 ```bash
-.venv/bin/python -m pip install ".[api,cli,mcp]"
-.venv/bin/memhub serve --mode system1
-```
+pip install "memhub[all]"
 
-在第二个终端激活同一环境，沿用相同数据目录。
+# 1. 启动本机后台服务（开机自启，仅监听 127.0.0.1；卸载用 memhub uninstall-service）
+memhub install-service
 
-```bash
-memhub install-host codex       # 按需接入具体工具
-memhub remember "青禾周五试用"
-memhub recall "青禾试用时间"
-memhub ui                       # 本机管理页
+# 2. 自动探测并接入本机已安装的 AI 工具（卸载用 memhub uninstall-host <工具名>）
+memhub install-host
+# 也可指定单个：memhub install-host claude-code / codex / cursor / agentica / ...
+# 关掉与 MemHub 重叠的宿主内置记忆：memhub install-host --exclusive
+
+# 3.（可选）一键导入本机已有的历史会话
+memhub scan --source all
+
+# 4. 终端检索，或在浏览器可视化管理记忆
+memhub recall "我之前做过哪些技术选型"
+memhub ui                          # 打开 http://127.0.0.1:8765/ui
 ```
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/shibing624/memhub/main/docs/public/ui-mem.png" width="840" alt="memhub ui 记忆管理页" />
 </p>
 
-支持采集的宿主在轮末异步提交，提示前钩子只处理本轮定位。模型按需用 Hub MCP 查询。明确保存须查看最终回执，排队中不能保证已形成可召回条目。历史导入和隐私设置见 [Hub 使用指南](docs/memhub.md)。
+接入后全程无感运行：每轮对话结束后台异步整理入库；下次在任意工具提问前自动召回当前项目规范、个人偏好与相关排障经验注入上下文，Agent 也可通过 MCP 主动查询或更新。
 
 <details>
 <summary>查看已支持的 18 种 AI 工具与接入能力表</summary>
 
-| 宿主工具 | 会话自动采集 | MCP 工具 | 历史导入 (`scan`) |
-|---|:---:|:---:|:---:|
-| **Claude Code** / **Codex** / **Cursor** / **Agentica** | ✅ | ✅ | ✅ |
-| **OpenCode** / **CodeBuddy** / **WorkBuddy** / **Kimi Code** | ✅ | ✅ | ✅ |
-| **ZCode** / **Qoder** / **GitHub Copilot** / **AWS Kiro** | ✅ | ✅ | ✅ |
-| **Trae** | ✅ | ✅ | — |
-| **Kimi CLI** | ✅ | ✅ | ✅ |
-| **DeepSeek Harness** | `scan`，或打开 `hub_capture_dsh` | ✅ | ✅ |
-| **Hermes** / **Cline** / **Pi** | `scan` | ✅ | ✅ |
-| **OpenClaw** | `scan` | — | ✅ |
+| 宿主工具 | 提问自动注入 | 会话自动采集 | MCP 工具 | 历史导入 (`scan`) |
+|---|:---:|:---:|:---:|:---:|
+| **Claude Code** / **Codex** / **Cursor** / **Agentica** | ✅ | ✅ | ✅ | ✅ |
+| **OpenCode** / **CodeBuddy** / **WorkBuddy** / **Kimi Code** | ✅ | ✅ | ✅ | ✅ |
+| **ZCode** / **Qoder** / **GitHub Copilot** / **AWS Kiro** | ✅ | ✅ | ✅ | ✅ |
+| **Trae** | ✅ | ✅ | ✅ | — |
+| **Kimi CLI** | MCP + Skill | ✅ | ✅ | ✅ |
+| **DeepSeek Harness** | MCP + Skill | `scan`，或打开 `hub_capture_dsh` | ✅ | ✅ |
+| **Hermes** / **Cline** / **Pi** | MCP + Skill | `scan` | ✅ | ✅ |
+| **OpenClaw** | Skill + CLI | `scan` | — | ✅ |
 
 </details>
 
-### 2. 多设备共用同一份档案
+### 2. 多台电脑同步（零服务器、不重算向量）
 
-其他可信客户端同时配置 `MEMHUB_HUB_URL`、`MEMHUB_HUB_API_KEY` 和 `MEMHUB_HUB_INSTANCE_ID`，直接连接已有服务。旧版设备间复制已停用。服务端可原生运行或用 `docker build -t dotmem-hub:local .` 构建。详见[空卷、私有网络、跨端核验与恢复](docs/memhub-server.md)。独立 SDK 和 `memhub-mcp` 使用独立目录。
+每台电脑保存完整本地库，检索只查本机；设备间仅同步压缩后的增量变更，接收端零模型调用：
+
+```bash
+memhub connect git git@github.com:you/my-memory.git                          # 推荐：私有 Git 仓库自动合并与冷备
+memhub connect dir "~/Library/Mobile Documents/com~apple~CloudDocs/memhub"   # 或：iCloud / Dropbox / Syncthing 目录
+memhub connect ssh user@your-server                                          # 或：自建 SSH 服务器
+```
+
+详见 [跨工具记忆中枢（Hub）](https://github.com/shibing624/memhub/blob/main/docs/memhub.md) 与 [多设备同步指南](https://github.com/shibing624/memhub/blob/main/docs/memhub-server.md)。
 
 ---
 
@@ -168,7 +183,7 @@ embed_api_key: ""  # 向量模型密钥（支持 embed_base_url 自定义网关�
 
 - [x] 快慢双系统分层记忆 + 专用决策模型版本演化
 - [x] 跨工具记忆中枢：18 种 AI 工具共享、历史导入、`memhub ui` 可视化管理
-- [x] 多个客户端直连同一 Hub
+- [x] 零服务器多端同步（私有 Git / 网盘文件夹 / SSH）
 - [x] 工程排障经验沉淀、实时项目红线注入与文件漂移检测
 - [x] LoCoMo / LongMemEval-S / PersonaMem-v2 公开评测第一 & 线上生产 A/B 验证 & 5 宿主实测 5/5
 - [ ] 云端托管 HTTP MCP（供远程无状态 Agent 直接连接）
@@ -203,7 +218,7 @@ embed_api_key: ""  # 向量模型密钥（支持 embed_base_url 自定义网关�
 
 | 使用指南 | 进阶与架构设计 |
 |---|---|
-| [跨工具记忆中枢（Hub）](docs/memhub.md) · [多端直连](docs/memhub-server.md) | [系统架构说明](https://github.com/shibing624/memhub/blob/main/docs/architecture.md) |
+| [跨工具记忆中枢（Hub）](https://github.com/shibing624/memhub/blob/main/docs/memhub.md) · [多设备同步](https://github.com/shibing624/memhub/blob/main/docs/memhub-server.md) | [系统架构说明](https://github.com/shibing624/memhub/blob/main/docs/architecture.md) |
 | [安装与配置](https://github.com/shibing624/memhub/blob/main/docs/getting-started/installation.md) · [SDK 快速开始](https://github.com/shibing624/memhub/blob/main/docs/getting-started/quickstart.md) | [四层认知记忆模型](https://github.com/shibing624/memhub/blob/main/docs/memory_layers.md) |
 | [Agent 框架集成](https://github.com/shibing624/memhub/blob/main/docs/integrations.md) · [MCP / REST 接口](https://github.com/shibing624/memhub/blob/main/docs/mcp_integration.md) | [JEV 写入裁决与版本链设计](https://github.com/shibing624/memhub/blob/main/docs/jev-memory-design.md) |
 | [评测数据与论文实验](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md) · [CLI 宿主实测](https://github.com/shibing624/memhub/blob/main/docs/host-eval.md) | [技术论文 arXiv:2612.30884](https://arxiv.org/abs/2612.30884)（[PDF](https://arxiv.org/pdf/2612.30884)） · [端到端示例](https://github.com/shibing624/memhub/blob/main/examples/README.md) |

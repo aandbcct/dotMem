@@ -44,8 +44,9 @@ class HubClient:
         hub_dir: str | Path | None = None,
         *,
         transport: httpx.AsyncBaseTransport | None = None,
+        local_only: bool = False,
     ) -> HubClient:
-        cfg = resolve_hub_config(hub_dir)
+        cfg = resolve_hub_config(hub_dir, local_only=local_only)
         client = cls(base_url=cfg.base_url, api_key=cfg.api_key, transport=transport)
         client.expected_instance = cfg.instance_id
         client.expected_scope = {"app_id": cfg.app_id, "user_id": "default", "agent_id": ""}

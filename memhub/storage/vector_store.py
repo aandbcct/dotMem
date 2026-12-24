@@ -398,11 +398,6 @@ class ChromaVectorStore(VectorStore):
             (self.origin, seq, kind, body),
         )
 
-    def _require_replica_store(self) -> None:
-        # 旧日志不包含档案的完整证据、关系和原件，不能拿它当整库复制。
-        if is_shared_store(self._lock_path.resolve().parent):
-            raise RuntimeError("共享档案不支持日志复制，请直连同一 Hub")
-
     def log_heads(self) -> dict[str, int]:
         """Per origin, the last sequence such that every entry up to it was received.
 
@@ -411,7 +406,6 @@ class ChromaVectorStore(VectorStore):
         After a compaction the log starts at ``log_base``: everything before it
         lives in the snapshot, so a head never goes below its base.
         """
-        self._require_replica_store()
         with self._guard():
             rows = self._journal.execute(
                 "SELECT origin, seq FROM log ORDER BY origin, seq"
@@ -490,10 +484,16 @@ class ChromaVectorStore(VectorStore):
         never comes back through an older entry; evidence edges travel with it,
         so a device built from it projects the same graph.
         """
-        self._require_replica_store()
         with self._guard():
             base = self.applied_heads()
             rows = self._all_rows()
+            # 原话的可见区间不能随日志压缩丢失。仅附定位，不复制文件或解析页。
+            by_id = {row["id"]: row for row in rows}
+            for mid, sid, start, stop, supports in self._journal.execute(
+                "SELECT memory_id,source_id,start,stop,supports FROM source_claims"
+            ):
+                if mid in by_id:
+                    by_id[mid].setdefault("claims", []).append([sid, start, stop, supports])
             tombstones = sorted(
                 r[0] for r in self._journal.execute("SELECT node_id FROM tombstones")
             )
@@ -516,7 +516,6 @@ class ChromaVectorStore(VectorStore):
 
     def mark_snapshot(self, epoch: int, base: dict[str, int]) -> None:
         """Record that the sync target's log now starts after ``base``."""
-        self._require_replica_store()
         with self._guard(), self._journal:
             self._set_meta("log_base", json.dumps(base))
             self._set_meta("snapshot_epoch", str(epoch))
@@ -533,7 +532,6 @@ class ChromaVectorStore(VectorStore):
         Retirement and version links merge the way replication merges them, so
         a store that already has everything ends up unchanged.
         """
-        self._require_replica_store()
         base = {name: int(seq) for name, seq in state["base"].items()}
         rows = _unpacked("nodes", state["nodes"])
         scopes: set[tuple[str, str, str]] = set()
@@ -583,6 +581,10 @@ class ChromaVectorStore(VectorStore):
                             "DELETE FROM log WHERE origin=? AND seq<=? AND applied=0",
                             (name, seq),
                         )
+                self._index_claims(rows, (
+                    {"memory_id": row["id"], "source_id": sid, "span": (start, stop), "supports": supports}
+                    for row in rows for sid, start, stop, supports in row.get("claims", [])
+                ))
                 self._record_projection(
                     rows, state["edges"], present, int(state["epoch"])
                 )
@@ -709,7 +711,6 @@ class ChromaVectorStore(VectorStore):
         changes). Entries carry their data: plan payloads and node rows with
         embeddings, so a receiver needs no model call.
         """
-        self._require_replica_store()
         after = after or {}
         out: list[dict] = []
         with self._guard():
@@ -780,7 +781,6 @@ class ChromaVectorStore(VectorStore):
         origin) until that node arrives from another origin. Re-receiving an entry
         is a no-op, so pulls may overlap.
         """
-        self._require_replica_store()
         received = 0
         with self._guard():
             for entry in entries:
@@ -896,6 +896,8 @@ class ChromaVectorStore(VectorStore):
         """Apply one received entry; the stored reference, or None while it must wait."""
         if kind == "nodes":
             self._merge_nodes(data)
+            with self._journal:
+                self._index_claims(data, ())
             scopes.update(
                 (r["meta"]["app_id"], r["meta"]["user_id"], r["meta"]["agent_id"])
                 for r in data
@@ -943,6 +945,7 @@ class ChromaVectorStore(VectorStore):
                     "INSERT OR IGNORE INTO requests (request_key, plan_id) VALUES (?, ?)",
                     (payload["request_key"], plan_id),
                 )
+            self._index_claims(payload["nodes"], payload.get("shared", {}).get("evidence", []))
             relations.finish(self._journal, plan_id, payload.get("shared", {}))
             if payload.get("edges") or any(
                 n["meta"]["layer"] == Layer.L3_DERIVED.value for n in payload["nodes"]
@@ -995,6 +998,22 @@ class ChromaVectorStore(VectorStore):
         if ids:
             self.collection.update(ids=ids, metadatas=metas)
 
+    def _index_claims(self, rows, evidence):
+        """本地提交、收到的变更与快照共用版本反查和原话可见区间。"""
+        for row in rows:
+            fact_id = json.loads(row["meta"].get("custom") or "{}").get("fact_id")
+            if fact_id:
+                self._journal.execute(
+                    "INSERT OR IGNORE INTO fact_versions(memory_id,fact_id) VALUES (?,?)",
+                    (row["id"], fact_id),
+                )
+        self._journal.executemany(
+            "INSERT INTO source_claims(memory_id, source_id, start, stop, supports) VALUES (?,?,?,?,?) "
+            "ON CONFLICT DO UPDATE SET supports=max(supports, excluded.supports)",
+            [(item["memory_id"], item["source_id"], *item["span"], item.get("supports", True))
+             for item in evidence],
+        )
+
     def _finish_plan(
         self, plan_id: str, scope_key: str, epoch: int, payload: dict
     ) -> None:
@@ -1020,19 +1039,7 @@ class ChromaVectorStore(VectorStore):
                 self._history.append(**event, event_key=f"{plan_id}:{i}")
         with self._journal:
             # 节点与历史都已落盘，同一事务公布版本、证据和完成状态。
-            for row in rows:
-                fact_id = json.loads(row["meta"]["custom"]).get("fact_id")
-                if fact_id:
-                    self._journal.execute(
-                        "INSERT INTO fact_versions(memory_id,fact_id) VALUES (?,?)",
-                        (row["id"], fact_id),
-                    )
-            self._journal.executemany(
-                "INSERT INTO source_claims(memory_id, source_id, start, stop, supports) VALUES (?,?,?,?,?) "
-                "ON CONFLICT DO UPDATE SET supports=max(supports, excluded.supports)",
-                [(item["memory_id"], item["source_id"], *item["span"], item.get("supports", True))
-                 for item in payload.get("shared", {}).get("evidence", [])],
-            )
+            self._index_claims(rows, payload.get("shared", {}).get("evidence", []))
             relations.finish(self._journal, plan_id, payload.get("shared", {}))
             if payload.get("edges") or any(
                 n["meta"]["layer"] == Layer.L3_DERIVED.value for n in rows

@@ -986,14 +986,6 @@ async def test_scan_all_hosts_through_core(
 ) -> None:
     hub = tmp_path / "hub"
     roots = _seed_transcripts(tmp_path / "home")
-    for host in ("codex", "claude-code"):
-        path, = SOURCE_SPECS[host].discover(roots[host])
-        if host == "codex":
-            _jsonl(path, [{"type": "event_msg", "payload": {"type": "task_complete"}}], mode="a")
-        else:
-            records = [json.loads(line) for line in path.read_bytes().splitlines()]
-            records[-1]["message"]["stop_reason"] = "end_turn"
-            _jsonl(path, records)
     core = _memory_client(hub, fake_embed, fake_llm, fake_jev)
     async with _attached_core(hub, core) as (_app, remote):
         summary = await scan_sources(
@@ -1412,7 +1404,10 @@ def test_cli_capture_hook_and_status(tmp_path: Path, monkeypatch) -> None:
         ),
     )
     assert hook.exit_code == 0
-    assert hook.output == ""
+    context = json.loads(hook.output)["hookSpecificOutput"]["additionalContext"]
+    assert context.startswith("<relevant-memories>") and "PyTorch" in context
+    # agentica speaks the same UserPromptSubmit wire as Claude Code / Codex, so
+    # the very same command and reply shape serve it — no per-host branch.
     agentica = runner.invoke(
         cli_main.app,
         ["hook", "agentica", "--hub-dir", str(hub)],
@@ -1426,7 +1421,11 @@ def test_cli_capture_hook_and_status(tmp_path: Path, monkeypatch) -> None:
         ),
     )
     assert agentica.exit_code == 0
-    assert agentica.output == ""
+    reply = json.loads(agentica.output)
+    assert reply == {"hookSpecificOutput": json.loads(hook.output)["hookSpecificOutput"]}
+    assert json.loads(hook.output)["systemMessage"] == "用 <private>…</private> 排除片段；包住整条提问则不记本轮。"
+    assert reply["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+    assert "PyTorch" in reply["hookSpecificOutput"]["additionalContext"]
     publish_runtime(base_url="http://127.0.0.1:8765", instance_id="core-1", pid=1, hub_dir=hub)
     status = runner.invoke(
         cli_main.app,
@@ -1706,10 +1705,13 @@ def test_prompt_hook_survives_recalled_conversations_without_a_time(
             ]}
 
     monkeypatch.setattr(cli_hub, "make_client", lambda _hub: FakeRemote())
-    emitted = []
-    monkeypatch.setattr(cli_hub.typer, "echo", emitted.append)
-    cli_hub._recall({"prompt": "错误码前缀?", "transcript_path": "/x.jsonl"}, 8, str(tmp_path), "claude-code")
-    context = json.loads(emitted[0])["hookSpecificOutput"]["additionalContext"]
+    out = runner.invoke(
+        cli_main.app, ["hook", "claude-code", "--hub-dir", str(tmp_path)],
+        input=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "错误码前缀?",
+                          "transcript_path": "/x.jsonl"}, ensure_ascii=False),
+    )
+    assert out.exit_code == 0, out.output
+    context = json.loads(out.output)["hookSpecificOutput"]["additionalContext"]
     assert "QX9" in context and "7.3" in context
     assert "[None]" not in context
     assert "[2026-" in context  # the dated one keeps its time
@@ -2582,10 +2584,13 @@ def test_recalled_dialogue_is_dated_and_oldest_first(tmp_path: Path, monkeypatch
             ]}
 
     monkeypatch.setattr(cli_hub, "make_client", lambda _hub: FakeRemote())
-    emitted = []
-    monkeypatch.setattr(cli_hub.typer, "echo", emitted.append)
-    cli_hub._recall({"prompt": "超时?", "cwd": "/w/repo"}, 8, str(tmp_path), "agentica")
-    context = json.loads(emitted[0])["hookSpecificOutput"]["additionalContext"]
+    out = runner.invoke(
+        cli_main.app, ["hook", "agentica", "--hub-dir", str(tmp_path)],
+        input=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "超时?",
+                          "cwd": "/w/repo"}, ensure_ascii=False),
+    )
+    assert out.exit_code == 0, out.output
+    context = json.loads(out.output)["hookSpecificOutput"]["additionalContext"]
     old, new = context.index("一直阻塞不加超时"), context.index("改成默认 300 秒超时")
     assert old < new
     assert f"[{format_time(1_793_500_000)}] 一直阻塞" in context
@@ -2612,10 +2617,13 @@ def test_long_recalled_dialogue_is_cut_to_the_passages_on_the_prompt(
             ]}
 
     monkeypatch.setattr(cli_hub, "make_client", lambda _hub: FakeRemote())
-    emitted = []
-    monkeypatch.setattr(cli_hub.typer, "echo", emitted.append)
-    cli_hub._recall({"prompt": "迁移脚本前要备份 ledger 吗"}, 8, str(tmp_path), "agentica")
-    context = json.loads(emitted[0])["hookSpecificOutput"]["additionalContext"]
+    out = runner.invoke(
+        cli_main.app, ["hook", "agentica", "--hub-dir", str(tmp_path)],
+        input=json.dumps({"hook_event_name": "UserPromptSubmit",
+                          "prompt": "迁移脚本前要备份 ledger 吗"}, ensure_ascii=False),
+    )
+    assert out.exit_code == 0, out.output
+    context = json.loads(out.output)["hookSpecificOutput"]["additionalContext"]
     assert "迁移脚本要先备份 ledger 库" in context
     assert len(context) < cli_hub.RAW_EXCERPT_CHARS + 400 < len(session)
 
@@ -2666,7 +2674,8 @@ def test_agentica_install_replaces_the_old_two_consumers_with_one(tmp_path: Path
 
 
 def test_hook_dispatches_on_the_event_name(tmp_path: Path, monkeypatch) -> None:
-    """前置钩子不预读，完成后才采集。"""
+    """``UserPromptSubmit`` recalls and never captures; any other event captures
+    and never prints context."""
     hub = tmp_path / "hub"
     spawned, recalled = [], []
     monkeypatch.setattr(cli_hub, "_spawn_detached", lambda argv, _log: spawned.append(argv))
@@ -2682,10 +2691,10 @@ def test_hook_dispatches_on_the_event_name(tmp_path: Path, monkeypatch) -> None:
 
     hook("hook", "agentica", hook_event_name="UserPromptSubmit", prompt="q1",
          transcript_path=str(transcript))
-    assert recalled == [] and spawned == []
+    assert recalled == ["q1"] and spawned == []
     hook("hook", "agentica", hook_event_name="run.completed", prompt="q1",
          transcript_path=str(transcript))
-    assert recalled == [] and len(spawned) == 1
+    assert recalled == ["q1"] and len(spawned) == 1
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs node to run the plugin")
@@ -2955,10 +2964,15 @@ def test_cursor_prompt_hook_replies_additional_context_scoped_to_workspace_root(
             ]}
 
     monkeypatch.setattr(cli_hub, "make_client", lambda _hub: FakeRemote())
-    emitted = []
-    monkeypatch.setattr(cli_hub.typer, "echo", emitted.append)
-    cli_hub._recall({"prompt": "测试命令?", "workspace_roots": ["/w/repo", "/w/other"]}, 8, str(tmp_path), "cursor")
-    reply = json.loads(emitted[0])
+    out = runner.invoke(
+        cli_main.app, ["hook", "cursor", "--hub-dir", str(tmp_path)],
+        input=json.dumps({
+            "hook_event_name": "beforeSubmitPrompt", "cursor_version": "3.27.22",
+            "workspace_roots": ["/w/repo", "/w/other"], "prompt": "测试命令?",
+        }, ensure_ascii=False),
+    )
+    assert out.exit_code == 0, out.output
+    reply = json.loads(out.output)
     assert list(reply) == ["additional_context"]
     assert reply["additional_context"].startswith("<relevant-memories>")
     assert "uv run pytest" in reply["additional_context"]
@@ -3316,7 +3330,7 @@ def test_doctor_only_reports_broken_dsh_capture(
         assert detail in rows[0]["detail"]
 
 
-def test_trae_hook_only_captures_prompt_and_answer(tmp_path: Path, monkeypatch) -> None:
+def test_trae_hook_recalls_then_captures_prompt_and_answer(tmp_path: Path, monkeypatch) -> None:
     recalled: list[dict] = []
     written: list[dict] = []
 
@@ -3349,7 +3363,10 @@ def test_trae_hook_only_captures_prompt_and_answer(tmp_path: Path, monkeypatch) 
 
     asked = hook("trae", hook_event_name="UserPromptSubmit", prompt="接口超时多少?")
     assert asked.exit_code == 0, asked.output
-    assert asked.output == "" and recalled == [] and written == []
+    context = json.loads(asked.output)["hookSpecificOutput"]
+    assert context["hookEventName"] == "UserPromptSubmit"
+    assert "接口超时是 7 秒" in context["additionalContext"]
+    assert recalled[0]["workspace"] == "/w/app" and written == []
 
     answered = hook("trae", hook_event_name="Stop", last_assistant_message="是 7 秒")
     assert answered.exit_code == 0 and answered.output == ""
@@ -3370,15 +3387,60 @@ def test_trae_hook_only_captures_prompt_and_answer(tmp_path: Path, monkeypatch) 
     assert ignored.exit_code == 0 and ignored.output == "" and recalled == []
 
 
-@pytest.mark.parametrize("host", ["kimi-code", "kiro", "copilot", "zcode", "cursor"])
-def test_prompt_hook_does_not_prefetch(tmp_path: Path, monkeypatch, host: str) -> None:
-    monkeypatch.setattr(cli_hub, "make_client", lambda *_: pytest.fail("不应调用 Hub"))
-    payload = {"session_id": "s", "prompt": "别查记忆"}
-    if host == "zcode":
-        payload["hookEventName"] = "UserPromptSubmit"
-    out = runner.invoke(cli_main.app, ["hook", host, "--hub-dir", str(tmp_path)], input=json.dumps(payload))
-    assert out.exit_code == 0 and not out.output
+def test_kimi_code_prompt_hook_replies_plain_text(tmp_path: Path, monkeypatch) -> None:
+    """kimi-code adds whatever the hook prints to the context and reads no JSON, so a
+    JSON reply would reach the model as raw JSON."""
 
+    class FakeRemote:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return None
+
+        async def recall(self, **kwargs):
+            empty = {k: [] for k in ("profile", "proactive", "normal", "raw", "schema", "catalog")}
+            return {"memories": empty, "conversations": [
+                {"session_id": "mcp:a", "content": "错误码前缀是 QX9", "memory_at": 1_793_600_000},
+            ]}
+
+    monkeypatch.setattr(cli_hub, "make_client", lambda _hub: FakeRemote())
+    out = runner.invoke(
+        cli_main.app, ["hook", "kimi-code", "--hub-dir", str(tmp_path)],
+        input=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s", "cwd": "/w",
+                          "prompt": "错误码前缀?"}, ensure_ascii=False),
+    )
+    assert out.exit_code == 0, out.output
+    assert out.output.startswith("<relevant-memories>") and "QX9" in out.output
+    assert "hookSpecificOutput" not in out.output
+
+    # Kiro also reads plain stdout from UserPromptSubmit.
+    kiro_out = runner.invoke(
+        cli_main.app, ["hook", "kiro", "--hub-dir", str(tmp_path)],
+        input=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s", "cwd": "/w",
+                          "prompt": "错误码前缀?"}, ensure_ascii=False),
+    )
+    assert kiro_out.exit_code == 0, kiro_out.output
+    assert kiro_out.output.startswith("<relevant-memories>") and "QX9" in kiro_out.output
+
+    # Copilot command hooks only read top-level additionalContext, and may omit hook_event_name.
+    cp_out = runner.invoke(
+        cli_main.app, ["hook", "copilot", "--hub-dir", str(tmp_path)],
+        input=json.dumps({"sessionId": "s", "cwd": "/w", "prompt": "错误码前缀?"}, ensure_ascii=False),
+    )
+    assert cp_out.exit_code == 0, cp_out.output
+    cp_reply = json.loads(cp_out.output)
+    assert list(cp_reply) == ["additionalContext"]
+    assert cp_reply["additionalContext"].startswith("<relevant-memories>")
+
+    # ZCode sends camelCase hookEventName / sessionId and reads hookSpecificOutput.
+    zc_out = runner.invoke(
+        cli_main.app, ["hook", "zcode", "--hub-dir", str(tmp_path)],
+        input=json.dumps({"hookEventName": "UserPromptSubmit", "sessionId": "s", "cwd": "/w",
+                          "prompt": "错误码前缀?"}, ensure_ascii=False),
+    )
+    assert zc_out.exit_code == 0, zc_out.output
+    assert "QX9" in json.loads(zc_out.output)["hookSpecificOutput"]["additionalContext"]
 
 
 def test_locate_transcript_for_new_hosts(tmp_path: Path) -> None:
@@ -3561,7 +3623,7 @@ async def test_progressive_disclosure_l0_source_id_lookup_and_cli(
         short_id = l0_id[:8]
 
         expanded = await remote.get_conversation(short_id, context_turns=1)
-        assert expanded["source_id"] == l0_id
+        assert expanded["source_id"] == short_id
         assert expanded["memory_id"] == l0_id
         assert len(expanded["conversations"]) == 2
         assert [c["is_anchor"] for c in expanded["conversations"]] == [False, True]
@@ -3575,8 +3637,7 @@ async def test_progressive_disclosure_l0_source_id_lookup_and_cli(
         async def __aexit__(self, *_exc):
             return None
 
-        async def get_conversation(self, sid: str, *, context_turns: int = 1, purpose: str):
-            assert purpose == "auto"
+        async def get_conversation(self, sid: str, *, context_turns: int = 1):
             assert sid == short_id and context_turns == 1
             return expanded
 
@@ -3828,13 +3889,14 @@ async def test_core_can_exclude_original_subdir_from_cli_recall(
 
         result = await asyncio.to_thread(runner.invoke, cli_main.app, invocation, input=payload)
         assert result.exit_code == 0, result.exception
+        assert len(seen) == 1
         if entrypoint == "hook":
             assert result.output == ""
         else:
             body = json.loads(result.output)
             assert body["skipped"] == "excluded"
             assert not any(body["memories"].values()) and body["conversations"] == []
-        assert seen == ([] if entrypoint == "hook" else [str(private)])
+        assert seen == [str(private)]
     await core.aclose()
 
 
@@ -4180,7 +4242,9 @@ async def test_doctor_command_and_hook_health_warning_on_failed_writes(
             ),
         )
         assert hook_out.exit_code == 0, hook_out.output
-        assert hook_out.output == ""
+        injected = json.loads(hook_out.output)["hookSpecificOutput"]["additionalContext"]
+        assert "⚠️ MemHub 后台有 1 条记忆写入失败" in injected
+        assert "memhub doctor" in injected
 
         # `doctor` probes the daemon over its socket; this Core lives inside the test
         # process, so hand it the live status the way the socket probe would.
@@ -4191,7 +4255,6 @@ async def test_doctor_command_and_hook_health_warning_on_failed_writes(
         empty_path = tmp_path / "empty-bin"
         empty_path.mkdir()
         monkeypatch.setenv("HOME", str(home))
-        monkeypatch.setenv("USERPROFILE", str(home))
         monkeypatch.setenv("PATH", str(empty_path))
         monkeypatch.setenv("MEMHUB_JEV_API_KEY", "k")
         monkeypatch.setenv("MEMHUB_LLM_API_KEY", "k")
