@@ -10,16 +10,18 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import platform
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 import webbrowser
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from statistics import median
 from typing import Any
@@ -50,6 +52,7 @@ from memhub.hub.config import (
 from memhub.hub.redact import sanitize_text
 from memhub.hub.sources import in_wiki_directory
 from memhub.hub.sources import SOURCES, TRANSCRIPT_HOSTS, locate_transcript, register_prompt, scan_file, scan_sources
+from memhub.locking import exclusive_file
 from memhub.retrieval.formatter import (
     covered_texts_by_source,
     format_memories,
@@ -79,8 +82,9 @@ SAME_SOURCE_EXCERPT_CHARS = 480
 # Default experimental thresholds when Core reply omits ``inject_policy``.
 PROCEDURE_FULL_SCORE = 0.40
 MAX_FULL_PROCEDURES = 2
-HUB_INJECT_MAX_CHARS = 3000
-HUB_INJECT_MAX_LINES = 120
+HUB_INJECT_MAX_CHARS = 1000
+HUB_INJECT_MAX_LINES = 40
+PROJECT_VIEW_REF_MAX_CHARS = 24000
 # Window dedup fallback TTL when the host hook payload carries no transcript path.
 HOOK_RECALL_FALLBACK_TTL_SECONDS = 1800
 HOOK_RECALL_MAX_TOKENS = 2000
@@ -642,6 +646,89 @@ def _compact_procedure_flags(
     return flags
 
 
+def _materialize_project_view_ref(
+    project_view: dict[str, Any] | None,
+    hub_dir: str | None,
+    workspace: str | None,
+) -> tuple[str | None, str | None]:
+    """Write full formatted Project View to a stable local Markdown file and return ``(path, digest)``."""
+    if not isinstance(project_view, dict):
+        return None, None
+    conventions = project_view.get("conventions") or []
+    procedures = project_view.get("procedures") or []
+    if not conventions and not procedures:
+        return None, None
+    enriched = {
+        **project_view,
+        "procedures": _with_local_drift(procedures, workspace),
+    }
+    rendered, rendered_ids = format_project_view(enriched, max_chars=PROJECT_VIEW_REF_MAX_CHARS)
+    if not rendered.strip():
+        return None, None
+    ws_label = canonical_workspace(workspace or project_view.get("workspace") or "") or "default"
+    ws_hash = hashlib.sha1(ws_label.encode("utf-8")).hexdigest()[:8]
+    leaf = "".join(ch if (ch.isalnum() or ch in "-_") else "-" for ch in Path(ws_label).name).strip("-") or "workspace"
+    target_dir = hub_root(hub_dir) / "project-views"
+    target_path = target_dir / f"{leaf}-{ws_hash}.md"
+    body = f"# Project View ({ws_label})\n\n{rendered}\n"
+    total_items = len(conventions) + len(procedures)
+    if len(rendered_ids) < total_items:
+        body += (
+            f"\n> 注：项目视图已按 {PROJECT_VIEW_REF_MAX_CHARS} 字符上限截断"
+            f"（当前展示 {len(rendered_ids)} / 共 {total_items} 条），其余请用 memory_search / memory_list 查询。\n"
+        )
+    all_ids = [
+        str(i.get("memory_id") or i.get("id") or "")
+        for i in (*conventions, *procedures)
+        if isinstance(i, dict)
+    ]
+    digest = hashlib.sha1(
+        (body + "\n" + ",".join(all_ids)).encode("utf-8")
+    ).hexdigest()[:12]
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(target_dir, 0o700)
+        # Windows 下另一个钩子读取旧视图时不能替换文件，按项目串行比较和写入。
+        with exclusive_file(target_path.with_suffix(".lock")) if os.name == "nt" else nullcontext():
+            try:
+                existing = target_path.read_text(encoding="utf-8") if target_path.exists() else None
+            except (OSError, UnicodeDecodeError):
+                existing = None
+            if existing != body:
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=str(target_dir),
+                    prefix=f".{target_path.name}.",
+                    suffix=".tmp",
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    os.chmod(tmp_path, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(body)
+                        fh.flush()
+                    os.replace(tmp_path, target_path)
+                except Exception:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+            else:
+                os.chmod(target_path, 0o600)
+        return str(target_path), digest
+    except OSError:
+        return None, digest
+
+
+def _resolve_effective_cap(local: int, policy: int | None) -> int:
+    """Combine local Settings cap with Hub policy cap while preserving ``0`` (unlimited)."""
+    if local <= 0:
+        return 0
+    if policy is not None and policy > 0:
+        return min(local, policy)
+    return local
+
+
 def build_hub_prompt_context(
     result: dict[str, Any],
     prompt: str,
@@ -654,6 +741,9 @@ def build_hub_prompt_context(
     procedure_full_score: float | None = None,
     seen_tokens: set[str] | None = None,
     emitted_tokens: set[str] | None = None,
+    inline_project_view: bool | None = None,
+    project_view_ref_path: str | None = None,
+    project_view_digest: str | None = None,
 ) -> str:
     """Budgeted progressive-disclosure context: project view + dynamic recall + novel L0."""
     policy = result.get("inject_policy") if isinstance(result.get("inject_policy"), dict) else {}
@@ -670,6 +760,11 @@ def build_hub_prompt_context(
         policy.get("procedure_full_score"), (int, float)
     ):
         proc_threshold = float(policy["procedure_full_score"])
+    inline_view = (
+        bool(policy.get("inline_project_view", False))
+        if inline_project_view is None
+        else bool(inline_project_view)
+    )
 
     raw_memories = result.get("memories") or {}
     memories: dict[str, Any] = {
@@ -704,7 +799,50 @@ def build_hub_prompt_context(
             ]
     raw_view = result.get("project_view")
     project_view: dict[str, Any] | None = None
+    view_ref_line = ""
+    view_ref_token = ""
     if isinstance(raw_view, dict):
+        raw_conventions = raw_view.get("conventions") or []
+        raw_procedures = raw_view.get("procedures") or []
+        if not inline_view and (raw_conventions or raw_procedures):
+            digest = project_view_digest or hashlib.sha1(
+                json.dumps(
+                    [
+                        [
+                            (str(i.get("memory_id") or i.get("id") or ""), str(i.get("content") or ""))
+                            for i in raw_conventions
+                            if isinstance(i, dict)
+                        ],
+                        [
+                            (
+                                str(i.get("memory_id") or i.get("id") or ""),
+                                str((i.get("procedure") or {}).get("task") or i.get("content") or ""),
+                            )
+                            for i in raw_procedures
+                            if isinstance(i, dict)
+                        ],
+                    ],
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            ).hexdigest()[:12]
+            view_ref_token = f"pv-ref:{project_view_ref_path or ''}:{digest}"
+            if view_ref_token not in seen_set:
+                counts = []
+                if raw_conventions:
+                    counts.append(f"{len(raw_conventions)} 条约定")
+                if raw_procedures:
+                    counts.append(f"{len(raw_procedures)} 条流程")
+                count_desc = "、".join(counts)
+                if project_view_ref_path:
+                    view_ref_line = (
+                        f"【项目视图 Project View】本工作区有 {count_desc}，"
+                        f"按需 read_file `{project_view_ref_path}` 或调用 memory_search / memory_list 查阅。"
+                    )
+                else:
+                    view_ref_line = (
+                        f"【项目视图 Project View】本工作区有 {count_desc}，"
+                        "按需调用 memory_search / memory_list 查阅。"
+                    )
         project_view = {
             **raw_view,
             "procedures": _with_local_drift(raw_view.get("procedures") or [], workspace),
@@ -748,7 +886,7 @@ def build_hub_prompt_context(
             return False
         return True
 
-    view_budget = (
+    view_budget = 0 if not inline_view else (
         1200 if char_cap <= 0 else min(char_cap, max(int(char_cap * 0.40), 240))
     )
     working_memories = dict(memories)
@@ -771,11 +909,14 @@ def build_hub_prompt_context(
                 if not (is_compact and _item_dedup_token(it, prefix="proc-idx") in seen_set)
             ]
             round_memories = {**working_memories, "procedures": kept_procs}
-        view_block, view_ids = format_project_view(
-            project_view,
-            exclude_ids=_kept_ids(round_memories),
-            max_chars=view_budget if project_view else 0,
-        )
+        if inline_view:
+            view_block, view_ids = format_project_view(
+                project_view,
+                exclude_ids=_kept_ids(round_memories),
+                max_chars=view_budget if project_view else 0,
+            )
+        else:
+            view_block, view_ids = view_ref_line, set()
         mem_block = format_memories(
             round_memories,
             procedure_full_score=proc_threshold,
@@ -797,11 +938,14 @@ def build_hub_prompt_context(
                 break
         if reduced:
             continue
-        if view_block and view_budget > 0:
+        if inline_view and view_block and view_budget > 0:
             nxt = len(view_block) - len(view_block.splitlines()[-1]) - 1
             if nxt < view_budget:
                 view_budget = max(0, nxt)
                 continue
+        if not inline_view and view_ref_line:
+            view_ref_line = ""
+            continue
         break
 
     covered = covered_texts_by_source(
@@ -834,6 +978,8 @@ def build_hub_prompt_context(
                 for sid in dict.fromkeys(str(s) for s in sids if s and text):
                     covered.setdefault(sid, []).append(text)
     if emitted_tokens is not None:
+        if not inline_view and view_block and view_ref_token:
+            emitted_tokens.add(view_ref_token)
         for group in ("profile", "proactive", "normal"):
             for item in working_memories.get(group) or []:
                 if isinstance(item, dict):
@@ -958,12 +1104,28 @@ def _recall(payload: dict[str, Any], limit: int, hub_dir: str | None, source: st
         return
     seen_tokens, state_meta = _load_hook_recall_state(hub_dir, source, payload)
     emitted_tokens: set[str] = set()
+    canon_ws = canonical_workspace(workspace) or None
+    pv_ref_path, pv_digest = (
+        (None, None)
+        if settings.hub_inline_project_view
+        else _materialize_project_view_ref(result.get("project_view"), hub_dir, canon_ws)
+    )
+    policy = result.get("inject_policy") if isinstance(result.get("inject_policy"), dict) else {}
+    policy_max = policy.get("max_chars") if isinstance(policy.get("max_chars"), int) else None
+    effective_max_chars = _resolve_effective_cap(settings.hub_inject_max_chars, policy_max)
+    policy_lines = policy.get("max_lines") if isinstance(policy.get("max_lines"), int) else None
+    effective_max_lines = _resolve_effective_cap(settings.hub_inject_max_lines, policy_lines)
     context = build_hub_prompt_context(
         result,
         prompt,
-        workspace=canonical_workspace(workspace) or None,
+        workspace=canon_ws,
+        max_chars=effective_max_chars,
+        max_lines=effective_max_lines,
         seen_tokens=seen_tokens,
         emitted_tokens=emitted_tokens,
+        inline_project_view=settings.hub_inline_project_view,
+        project_view_ref_path=pv_ref_path,
+        project_view_digest=pv_digest,
     )
     _save_hook_recall_state(state_meta, seen_tokens, emitted_tokens)
     output: dict[str, Any] = {}

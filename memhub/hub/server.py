@@ -969,6 +969,7 @@ def create_hub_app(
                 "max_chars": core_client.settings.hub_inject_max_chars,
                 "max_lines": core_client.settings.hub_inject_max_lines,
                 "procedure_full_score": core_client.settings.hub_procedure_full_score,
+                "inline_project_view": core_client.settings.hub_inline_project_view,
             },
         })
         if project_view is not None:

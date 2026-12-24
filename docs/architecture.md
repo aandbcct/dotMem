@@ -2,7 +2,7 @@
 
 > 可选阅读。安装、写记忆、接 MemHub 都不用看这一页。
 >
-> 关于写时版本化架构、生产实测延迟与消融分析，也可阅读技术论文 [*Remembering What Still Holds*](public/Versioned-memory.pdf)（[GitHub PDF](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf)）。
+> 关于写时版本化架构、生产实测延迟与消融分析，也可阅读技术论文 [*Remembering What Still Holds: Deploying Versioned Memory for Advertiser Support*](https://arxiv.org/abs/2612.30884)（[PDF](https://arxiv.org/pdf/2612.30884)）。
 
 memhub 采用「核心 SDK + 生态接入层」的分层设计。**SDK 是唯一的核心**，对外的
 CLI / REST / MCP / Skill 都是围绕它的并列接入方式（frontends），互不依赖、可按需启用。
@@ -101,7 +101,13 @@ Python 侧的全量语料读取与缓存重建。
 项目视图计算会话边界只读取 L0 的元数据（`get_metadata_nodes`），不把原始对话
 正文拉进 Python；本机 1895 条 L0 实测这一步的读取耗时与读全文相当，收益是内存
 占用而不是时延。原始对话的 BM25 语料也限定 `is_latest`。注入文本有
-`hub_inject_max_chars`（默认 3000）等硬上限，长度不随库增长。
+`hub_inject_max_chars`（默认 1000）与 `hub_inject_max_lines`（默认 40）硬上限，
+且 `hub_inline_project_view` 默认 `false`（完整项目视图原子落盘至 `<hub_dir>/project-views/`
+仅注入单行可召回 ref 指针），长度不随库增长。
+
+`/v1/hub/recall` 的对象摘录、记忆和原话共用独立的正文预算。
+`hub_recall_max_chars` 默认 3000，`hub_recall_max_lines` 默认 120。
+超限时只返回完整条目并标记 `truncated`。调整 `hub_inject_max_*` 只影响提示词注入。
 
 **怎么观测。** `/v1/hub/status` 的 `recall` 按 `warm` / `after_write` / `cold` /
 `embedding` 分桶记录最近 15 分钟样本，`memhub doctor` 只在最近 5 个样本里至少

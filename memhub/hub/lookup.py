@@ -197,7 +197,7 @@ def result(client, body, groups, hits, sessions, retired):
     if objects or (body.context and body.context.objects is not None):
         result["objects"] = objects[:body.limit]
         cut |= len(objects) > body.limit
-    chars, lines = client.settings.hub_inject_max_chars, client.settings.hub_inject_max_lines
+    chars, lines = client.settings.hub_recall_max_chars, client.settings.hub_recall_max_lines
     for group in [result.get("objects", []), groups["normal"], *[g for k, g in groups.items() if k != "normal"],
                   result["conversations"]]:
         for i, row in enumerate(group):

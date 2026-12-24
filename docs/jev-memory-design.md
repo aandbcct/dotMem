@@ -2,7 +2,7 @@
 
 > 可选阅读。这一页是写入决策的实现说明，写应用时不用看。
 >
-> 写时版本化、事件时间保护与 `MEMJEV` 决策模型的实证评估见 [benchmarks.md](benchmarks.md) 及技术论文 [*Remembering What Still Holds*](public/Versioned-memory.pdf)。
+> 写时版本化、事件时间保护与 `MEMJEV` 决策模型的实证评估见 [benchmarks.md](benchmarks.md) 及技术论文 [*Remembering What Still Holds*](https://arxiv.org/abs/2612.30884)（[PDF](https://arxiv.org/pdf/2612.30884)）。
 
 实现只保留 system1 和 dual。
 

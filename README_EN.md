@@ -13,7 +13,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf"><img src="https://img.shields.io/badge/Paper-PDF%20(arXiv%20pending)-b31b1b.svg" alt="Technical Paper PDF" /></a>
+  <a href="https://arxiv.org/abs/2612.30884"><img src="https://img.shields.io/badge/arXiv-2612.30884-b31b1b.svg" alt="arXiv:2612.30884" /></a>
+  <a href="https://huggingface.co/papers/2612.30884"><img src="https://img.shields.io/badge/HF%20Papers-Daily%20Papers-ffd21e.svg" alt="Hugging Face Daily Papers" /></a>
   <a href="https://badge.fury.io/py/memhub"><img src="https://badge.fury.io/py/memhub.svg" alt="PyPI version" /></a>
   <a href="https://github.com/shibing624/memhub/stargazers"><img src="https://img.shields.io/github/stars/shibing624/memhub?style=flat&color=yellow" alt="GitHub stars" /></a>
   <a href="https://github.com/shibing624/memhub/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License Apache 2.0" /></a>
@@ -23,7 +24,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/shibing624/memhub/blob/main/README.md">简体中文</a> | English | <a href="https://shibing624.github.io/memhub">Documentation</a> | <a href="https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf">Paper PDF</a>
+  <a href="https://github.com/shibing624/memhub/blob/main/README.md">简体中文</a> | English | <a href="https://shibing624.github.io/memhub">Documentation</a> | <a href="https://arxiv.org/abs/2612.30884">arXiv</a> | <a href="https://arxiv.org/pdf/2612.30884">Paper PDF</a>
 </p>
 
 <p align="center">
@@ -53,7 +54,7 @@ Project rules set in Cursor don't carry over to Claude Code or Codex. When your 
 ### Highlights
 
 - **Shared across 18 AI tools, useful on Day 1**: Connects Claude Code, Codex, Cursor, Agentica, OpenClaw, and more to one local store. Incrementally imports existing local transcripts so past work isn't lost.
-- **Automatic state evolution**: When preferences or technical decisions change, write-time adjudication automatically retires outdated claims, keeps version chains, and surfaces only current truth (see [Architecture](https://github.com/shibing624/memhub/blob/main/docs/architecture.md) & [Paper PDF](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf)).
+- **Automatic state evolution**: When preferences or technical decisions change, write-time adjudication automatically retires outdated claims, keeps version chains, and surfaces only current truth (see [Architecture](https://github.com/shibing624/memhub/blob/main/docs/architecture.md) & [arXiv:2612.30884](https://arxiv.org/abs/2612.30884)).
 - **Purpose-built for coding**: Distills debugging sessions into *symptom → root cause & fix → touched files* while stripping noisy command output and automated background callbacks. Project-wide rules stay pinned, and renamed/deleted files trigger drift warnings.
 - **Sub-100ms reads & full ownership**: Production memory reads take **38 ms** median (`~0.17s` lexical recall on 5k+ facts, **88.9%** prefix cache hit rate) with budgeted progressive disclosure. Includes `memhub ui` browser management, `<private>...</private>` redaction tags, and secret scrubbing.
 
@@ -124,7 +125,7 @@ Evaluated from empty stores using **Qwen3.8-27B** and **bge-m3** across all syst
 
 - **Large-Scale Production Validation**: In a two-week online A/B test on a deployed advertising support assistant, versioned memory raised satisfactory replies from `64.2%` to **`72.8%` (+13.4%)**, cut outdated-fact answers by **`−79.8%`**, repeated questions by **`−58.8%`**, and human handoffs by **`−9.2%`**, at a **`38 ms`** median memory read (and achieved **`93.70%`** completeness / **`0.46%`** stale rate on the 540-question cross-day benchmark).
 
-> Full online A/B metrics, 540-question cross-day results, ablations, and ingestion throughput are in [docs/benchmarks.md](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md) and our [Technical Paper PDF (arXiv pending)](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf).
+> Full online A/B metrics, 540-question cross-day results, ablations, and ingestion throughput are in [docs/benchmarks.md](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md) and our paper [arXiv:2612.30884](https://arxiv.org/abs/2612.30884) ([PDF](https://arxiv.org/pdf/2612.30884)).
 
 ### 2. End-to-End CLI Host Evaluation
 
@@ -180,8 +181,9 @@ Feedback and feature requests welcome in [Issues](https://github.com/shibing624/
 
 ## News
 
+- [2026/12/21] **Paper Live on arXiv & Hugging Face Daily Papers**: [*Remembering What Still Holds: Deploying Versioned Memory for Advertiser Support*](https://arxiv.org/abs/2612.30884) ([PDF](https://arxiv.org/pdf/2612.30884) · [HF Daily Papers](https://huggingface.co/papers/2612.30884)).
 - [2026/12/09] **v0.2.6**: `memhub doctor` reports host memory that overlaps MemHub; `memhub install-host --exclusive` turns that built-in memory off. Procedure extraction now sees compact tool receipts, and a stuck write can no longer block the queue. See [Release-v0.2.6](https://github.com/shibing624/memhub/releases/tag/v0.2.6).
-- [2026/12/03] **Technical Paper Released**: Published [*Remembering What Still Holds: Versioned Long-Term Memory for Chat Agents in Deployed Advertising Support*](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf) (submitted to arXiv, preprint pending), with full benchmark and production A/B results updated in [docs/benchmarks.md](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md).
+- [2026/12/03] **Technical Paper Released**: Published the preprint [*Remembering What Still Holds: Deploying Versioned Memory for Advertiser Support*](https://arxiv.org/abs/2612.30884), with full benchmark and production A/B results updated in [docs/benchmarks.md](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md).
 - [2026/11/22] **v0.2.5**: Whole-turn `<private>` blocks and `memhub_excluded_projects`; optional DeepSeek Harness live capture; scheduled tasks and background reports stay out of memory; memory tool replies are size-capped. See [Release-v0.2.5](https://github.com/shibing624/memhub/releases/tag/v0.2.5).
 - [2026/11/12] **v0.2.4**: Expanded to 18 AI hosts; `memhub install-host` auto-detects installed tools; added `memhub doctor` and budgeted progressive disclosure; unified Agentica CLI/Web/Desktop/IM capture. See [Release-v0.2.4](https://github.com/shibing624/memhub/releases/tag/v0.2.4).
 
@@ -206,7 +208,7 @@ Full documentation: **[https://shibing624.github.io/memhub](https://shibing624.g
 | [Cross-Tool Memory Hub](docs/memhub.md) · [Multi-client access](docs/memhub-server.md) | [System Architecture](https://github.com/shibing624/memhub/blob/main/docs/architecture.md) |
 | [Installation & Config](https://github.com/shibing624/memhub/blob/main/docs/getting-started/installation.md) · [SDK Quickstart](https://github.com/shibing624/memhub/blob/main/docs/getting-started/quickstart.md) | [Four-Layer Cognitive Memory](https://github.com/shibing624/memhub/blob/main/docs/memory_layers.md) |
 | [Framework Integrations](https://github.com/shibing624/memhub/blob/main/docs/integrations.md) · [MCP & REST API](https://github.com/shibing624/memhub/blob/main/docs/mcp_integration.md) | [JEV Write Adjudication & Version Chains](https://github.com/shibing624/memhub/blob/main/docs/jev-memory-design.md) |
-| [Benchmarks & Paper Experiments](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md) · [CLI Host Evaluation](https://github.com/shibing624/memhub/blob/main/docs/host-eval.md) | [Technical Paper PDF (arXiv pending)](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf) · [Runnable Examples](https://github.com/shibing624/memhub/blob/main/examples/README.md) |
+| [Benchmarks & Paper Experiments](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md) · [CLI Host Evaluation](https://github.com/shibing624/memhub/blob/main/docs/host-eval.md) | [Paper arXiv:2612.30884](https://arxiv.org/abs/2612.30884) ([PDF](https://arxiv.org/pdf/2612.30884)) · [Runnable Examples](https://github.com/shibing624/memhub/blob/main/examples/README.md) |
 
 ## Community & Support
 
@@ -220,12 +222,15 @@ Full documentation: **[https://shibing624.github.io/memhub](https://shibing624.g
 ## Citation
 
 ```bibtex
-@article{xu2026versionedmemory,
-  author  = {Xu, Ming and Sun, Yiding and Shang, Linfang and Hu, Lingxiang and Zheng, Ning and Xu, Wei},
-  title   = {Remembering What Still Holds: Versioned Long-Term Memory for Chat Agents in Deployed Advertising Support},
-  journal = {arXiv preprint (submitted)},
-  year    = {2026},
-  url     = {https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf}
+@misc{xu2026versionedmemory,
+  title         = {Remembering What Still Holds: Deploying Versioned Memory for Advertiser Support},
+  author        = {Ming Xu and Yiding Sun and Linfang Shang and Lingxiang Hu and Ning Zheng and Wei Xu},
+  year          = {2026},
+  eprint        = {2612.30884},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CL},
+  doi           = {10.48550/arXiv.2612.30884},
+  url           = {https://arxiv.org/abs/2612.30884}
 }
 
 @misc{xu2026memhub,

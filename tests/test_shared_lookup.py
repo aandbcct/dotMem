@@ -4,6 +4,7 @@ import json
 import httpx
 import pytest
 
+from memhub.cli.hub import build_hub_prompt_context
 from memhub.client import MemoryClient
 from memhub.hub.server import create_hub_app
 from memhub.types import Layer, MemoryNode
@@ -227,6 +228,27 @@ async def test_links_and_hidden_support(lookup, fake_llm):
     assert "库存服务" not in json.dumps(await ask(http, q), ensure_ascii=False)
     history = await ask(http, "库存服务", purpose="history")
     assert history["memories"]["normal"][0]["state"] == "archived"
+
+
+@pytest.mark.parametrize("text", ["已完成核验。" * 45, "已验收。\n" * 11], ids=["chars", "lines"])
+async def test_recall_keeps_full_rows_before_prompt_budget(lookup, fake_embed, text):
+    client, http = lookup
+    params = dict(app_id=client.settings.default_app_id, user_id="default", agent_id="", session_id="s")
+    client.factory.vector.upsert([
+        MemoryNode(content=f"事项{i}：" + text, layer=Layer.L1_FACT,
+                   embedding=fake_embed.embed_sync(str(i)), **params) for i in range(5)
+    ])
+    result = await ask(http, "事项", limit=5)
+    rows = result["memories"]["normal"]
+    assert len(rows) == 5 and not result["truncated"]
+    prompt = build_hub_prompt_context(result, "事项")
+    assert len(prompt) <= 1000 and len(prompt.splitlines()) <= 40
+    assert 0 < prompt.count("事项") < len(rows)
+
+    # 接口仍按自己的预算截断，条目保持完整。
+    client.settings.hub_recall_max_chars = len(rows[0]["content"])
+    limited = await ask(http, "事项", limit=5)
+    assert limited["truncated"] and limited["memories"]["normal"] == rows[:1]
 
 
 @pytest.mark.parametrize("size", [40, 400])

@@ -12,7 +12,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -178,7 +178,11 @@ class Settings(BaseSettings):
     jev_timeout: float = 30.0
     jev_max_questions: int = 64
     jev_max_request_chars: int = 100_000
-    jev_max_question_chars: int = 60_000
+    # Budget for one state plus one question, and the state budget both reconcilers
+    # trim their candidate heads to. System One answers 422 "请求校验失败" once the
+    # state alone passes roughly 52k characters (measured: 51,990 accepted, 53,000
+    # rejected; question size does not count), so keep a margin under that.
+    jev_max_question_chars: int = 45_000
     reconcile_concurrency: int = 4
     reconcile_candidate_limit: int = 64
     reconcile_batch_size: int = 1
@@ -277,12 +281,16 @@ class Settings(BaseSettings):
     # user text is kept first. Leaves room for drafts and heads inside
     # ``jev_max_question_chars``.
     procedure_source_max_chars: int = 24_000
+    # 结构化召回供多端共用，单独限制正文，避免提示词预算提前裁掉关联依据。
+    hub_recall_max_chars: int = Field(default=3_000, gt=0)
+    hub_recall_max_lines: int = Field(default=120, gt=0)
     # Hub prompt-hook progressive disclosure (experimental calibration knobs):
     # shared char/line cap across project view + dynamic recall + L0 excerpts,
     # and score threshold above which procedures expand their full solution.
-    hub_inject_max_chars: int = 3_000
-    hub_inject_max_lines: int = 120
+    hub_inject_max_chars: int = 1_000
+    hub_inject_max_lines: int = 40
     hub_procedure_full_score: float = 0.40
+    hub_inline_project_view: bool = False
 
     @field_validator(
         "jev_timeout",

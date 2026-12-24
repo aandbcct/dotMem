@@ -618,6 +618,11 @@ def test_hook_recall_dedups_within_window_and_resets_after_compact(
             return json.loads(json.dumps(recall_payload))
 
     monkeypatch.setattr(cli_hub, "make_client", lambda _hub_dir: FakeClient())
+    monkeypatch.setattr(
+        cli_hub,
+        "hub_settings",
+        lambda _hub_dir: Settings(storage_dir=str(hub_dir / "store"), hub_inline_project_view=True),
+    )
 
     payload_base = {
         "hook_event_name": "UserPromptSubmit",
