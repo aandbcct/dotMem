@@ -449,7 +449,9 @@ def hub_ui(
     """在浏览器里按项目查看、搜索、编辑、删除记忆（页面由本机 Core 提供）。"""
     cfg = resolve_hub_config(hub_dir)
     # The token rides in the fragment: it never reaches a server log or a referer.
-    params = {"token": cfg.api_key, "instance_id": cfg.instance_id, "app_id": cfg.app_id}
+    params = {"token": cfg.api_key}
+    if getattr(cfg, "instance_id", ""):
+        params.update(instance_id=cfg.instance_id, app_id=cfg.app_id)
     if target:
         if not re.fullmatch(r"(memory|source|file)=[A-Za-z0-9_-]+", target):
             raise typer.BadParameter("请使用 Wiki 页内的 memory、source 或 file 引用")
@@ -1540,7 +1542,9 @@ def hub_memory_get(
     typer.echo("\n".join(lines))
 
 
-def _personal_write(hub_dir: str | None, mode: str, content: str, retry: str, **fields: Any) -> None:
+def _personal_write(
+    hub_dir: str | None, mode: str, content: str, retry: str, *, wait: bool = True, **fields: Any
+) -> None:
     content = sanitize_text(content, redact=True)
     excluded = _excluded_at_cwd(hub_dir)
     if excluded or not content.strip():
@@ -1564,7 +1568,7 @@ def _personal_write(hub_dir: str | None, mode: str, content: str, retry: str, **
             source = {"client": "cli-" + installation, "session": "cli", "message": request_id,
                       "role": "user", "at": int(pieces[1])}
             payload = dict(request_id=request_id, source=source, mode=mode, content=content,
-                           wait=True, **fields)
+                           wait=wait, **fields)
             try:
                 return await client.recover_write(payload) if retry else await client.write(**payload)
             except httpx.TransportError as exc:
@@ -1686,11 +1690,12 @@ def hub_write_status(request_id: str, hub_dir: str | None = HubDir) -> None:
 @hub_app.command("remember")
 def hub_remember(
     content: str = typer.Argument(..., help="要长期记住的原文"),
+    wait: bool = typer.Option(False, "--wait", help="等到提炼结束，默认受理后即返回请求号"),
     retry: str = typer.Option("", "--retry", help="原请求号，先查后恢复"),
     hub_dir: str | None = HubDir,
 ) -> None:
     """本人明确保存，按回执判断是否形成记忆。"""
-    _personal_write(hub_dir, "remember", content, retry)
+    _personal_write(hub_dir, "remember", content, retry, wait=wait)
 
 
 @hub_app.command("memory-list")
@@ -1728,12 +1733,24 @@ def hub_memory_update(
     memory_id: str = typer.Argument(..., help="memory-list 返回的 id"),
     content: str = typer.Argument(..., help="更正后的完整内容"),
     outdated: bool = typer.Option(False, "--outdated", help="本人已查明所选末版已过时"),
+    receipt: bool = typer.Option(False, "--receipt", help="按本人指令记录来源并返回可恢复的详细回执"),
     retry: str = typer.Option("", "--retry", help="原请求号，先查后恢复"),
     hub_dir: str | None = HubDir,
 ) -> None:
     """更正一条记忆：追加新版本，旧版本保留为历史。"""
-    _personal_write(hub_dir, "correct", content, retry, target=memory_id,
-                    **({"expected_use": "outdated"} if outdated else {}))
+    if receipt or retry or outdated:
+        _personal_write(hub_dir, "correct", content, retry, target=memory_id,
+                        **({"expected_use": "outdated"} if outdated else {}))
+        return
+    if _excluded_at_cwd(hub_dir):
+        _echo({"skipped": "excluded"})
+        return
+
+    async def remote() -> dict[str, Any]:
+        async with make_client(hub_dir) as client:
+            return await client.update_memory(memory_id, content)
+
+    _echo(asyncio.run(remote()))
 
 
 @hub_app.command("memory-use")
@@ -1784,12 +1801,24 @@ def hub_archive_project(
 @hub_app.command("memory-delete")
 def hub_memory_delete(
     memory_id: str = typer.Argument(..., help="memory-list 返回的 id"),
+    receipt: bool = typer.Option(False, "--receipt", help="按本人指令记录来源并返回可恢复的详细回执"),
     retry: str = typer.Option("", "--retry", help="原请求号，先查后恢复"),
     hub_dir: str | None = HubDir,
 ) -> None:
     """删除（归档）一条当前记忆。"""
-    _personal_write(hub_dir, "archive", f"memory-delete {memory_id}", retry,
-                    target=memory_id, expected_use="normal")
+    if receipt or retry:
+        _personal_write(hub_dir, "archive", f"memory-delete {memory_id}", retry,
+                        target=memory_id, expected_use="normal")
+        return
+    if _excluded_at_cwd(hub_dir):
+        _echo({"skipped": "excluded"})
+        return
+
+    async def remote() -> dict[str, Any]:
+        async with make_client(hub_dir) as client:
+            return await client.delete_memory(memory_id)
+
+    _echo(asyncio.run(remote()))
 
 
 def daemon_status(root: Path) -> dict[str, Any] | None:
@@ -1800,7 +1829,7 @@ def daemon_status(root: Path) -> dict[str, Any] | None:
     ``asyncio.run`` raises.
     """
     try:
-        cfg = resolve_hub_config(root)
+        cfg = resolve_hub_config(root, local_only=True)
     except (RuntimeError, ValueError, OSError):
         # No runtime.json or token: the Core was never started on this machine.
         return None

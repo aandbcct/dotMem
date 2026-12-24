@@ -340,3 +340,29 @@ async def test_project_ellipsis_requires_visible_earlier_user_mention(client, fa
     for change in result["changes"]:
         mid = change["memory_id"]
         assert bool(store.relations(versions=[mid])) == (store.get(mid).content == mention)
+
+
+async def test_procedure_replay_after_interrupted_fact_pass(client, fake_llm, fake_jev, monkeypatch):
+    payload = turn("验证 WAL", "执行 PRAGMA journal_mode。")
+    payload["messages"][-1].update(role="assistant", references=[{"memory_id": "source-version"}])
+    payload["tool_files"] = []
+    fake_llm.responses["json"] = {"candidates": [{
+        "task": "验证 WAL", "solution": "执行 PRAGMA journal_mode。", "search_keys": ["WAL"],
+    }]}
+    fake_llm.responses["extract"] = {"facts": []}
+    fake_jev.responses = {"scene": "CODING", "0:action": "ADD_SUPPLEMENT"}
+
+    async def interrupt(**kwargs):
+        raise RuntimeError("模拟方法提交后中断")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client.writer.agent, "run_system1", interrupt)
+        with pytest.raises(RuntimeError, match="模拟方法提交后中断"):
+            await process_write(client, payload)
+    result = await process_write(client, dict(payload, request_id="retry"))
+    change, = result["changes"]
+    assert result["outcome"] == "saved"
+    method = client.factory.vector.get(change["memory_id"])
+    assert method.kind == "procedure" and method.custom["depends_on"] == ["source-version"]
+    assert sum("scene" in call["questions"] for call in fake_jev.calls) == 1
+    assert len(fake_llm.calls) == 2

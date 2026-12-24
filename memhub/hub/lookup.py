@@ -31,8 +31,9 @@ def _raw(client, body, hits, sessions, retired):
             return []
         supports = vector.get_metadata_nodes(_scope(client, [Layer.L1_FACT, Layer.L2_PROFILE, Layer.L3_DERIVED]))
         batch = vector.claim_sets([n.node_id for n in nodes]), vis.available(vector, supports, "auto")
+        claims = retired.get(client, nodes)
         return [replace(n, content=row["content"], tags=[]) for n in nodes
-                for row in vis.fragments(vector, n, "auto", batch=batch)]
+                for row in vis.fragments(vector, n, "auto", batch=batch, retired=claims.get(n.node_id))]
 
     nodes, index = _LEXICAL_CACHE.get(vector, where | {"has_claims": True}, prepare=prepare)
     terms = tokenize(body.query)
@@ -41,13 +42,13 @@ def _raw(client, body, hits, sessions, retired):
     semantic = {item.memory_id: item.score for item in hits}
     scores.update(semantic)
     raws = vector.get_by_ids(list(scores))
-    excluded = retired.get(client, raws.values())
+    claims = retired.get(client, raws.values())
     rows = []
     for mid, score in scores.items():
-        if mid in excluded or mid not in raws:
+        if mid not in raws:
             continue
-        for row in vis.fragments(vector, raws[mid], "auto"):
-            if mid not in semantic and not set(terms).intersection(tokenize(row["content"])):
+        for row in vis.fragments(vector, raws[mid], "auto", retired=claims.get(mid)):
+            if (mid not in semantic or mid in claims) and not set(terms).intersection(tokenize(row["content"])):
                 continue
             rows.append(dict(row, score=score))
     return rows
@@ -202,9 +203,11 @@ def result(client, body, groups, hits, sessions, retired):
                   result["conversations"]]:
         for i, row in enumerate(group):
             text = row.get("snippet", row.get("content", ""))
-            chars -= len(text)
-            lines -= text.count("\n") + 1
-            if chars < 0 or lines < 0:
+            if chars is not None:
+                chars -= len(text)
+            if lines is not None:
+                lines -= text.count("\n") + 1
+            if (chars is not None and chars < 0) or (lines is not None and lines < 0):
                 cut = True
                 del group[i:]
                 break

@@ -895,10 +895,6 @@ async def search_hybrid(
         return_exceptions=True,
     )
 
-    if hub_query.get() is not None:
-        for result in results:
-            if isinstance(result, Exception):
-                raise result
     vdb_semantic_hits = results[0] if not isinstance(results[0], Exception) else []
     profile_hits = results[1] if not isinstance(results[1], Exception) else []
     graph_schema_hits = results[2] if not isinstance(results[2], Exception) else []

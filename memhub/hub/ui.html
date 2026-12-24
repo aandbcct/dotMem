@@ -528,6 +528,12 @@ let connected = false;
 async function api(method, path, body, binary = false) {
   if (!connected && path !== "/v1/hub/identity") {
     const id = await api("GET", "/v1/hub/identity");
+    // 上游本机链接只有令牌，首次连接后保持同一实例和分区。远端仍须预先指定。
+    if (!sessionStorage.getItem("hub-instance") && !sessionStorage.getItem("hub-app") &&
+        ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname) && id.instance_id && id.scope?.app_id) {
+      sessionStorage.setItem("hub-instance", id.instance_id);
+      sessionStorage.setItem("hub-app", id.scope.app_id);
+    }
     if (!id.instance_id || id.instance_id !== sessionStorage.getItem("hub-instance") ||
         id.scope?.app_id !== sessionStorage.getItem("hub-app") || id.scope.user_id !== "default" ||
         id.scope.agent_id !== "" || !Array.isArray(id.capabilities) ||
@@ -592,7 +598,9 @@ async function write(mode, content, fields = {}) {
 
 async function load() {
   dismissInspection();
-  const data = await api("GET", "/v1/hub/memories");
+  const history = state.history;
+  const data = await api("GET", "/v1/hub/memories" + (history ? "?purpose=history" : ""));
+  if (history !== state.history) return;
   state.rows = data.memories;
   state.byId = Object.fromEntries(state.rows.map(r => [r.id, r]));
   render();
@@ -706,7 +714,7 @@ function card(row) {
   const id = esc(row.id);
   const tools = row.is_latest ? `<div class="card-tools">
     ${row.kind !== "raw" ? `<button class="icon-btn" type="button" data-edit="${id}" title="编辑记忆" aria-label="编辑记忆">${EDIT_SVG}</button>` : ""}
-    ${row.kind !== "raw" ? `<button class="icon-btn delete" type="button" data-del="${id}" title="归档记忆" aria-label="归档记忆">${DELETE_SVG}</button>` : ""}
+    <button class="icon-btn delete" type="button" data-del="${id}" title="删除记忆（归档）" aria-label="删除记忆">${DELETE_SVG}</button>
   </div>` : "";
   return `<div class="card ${isOpen ? "open" : ""} ${row.is_latest ? "" : "old"} ${isHit ? "hit" : ""}" data-card="${esc(row.id)}">
     <div class="card-header">
@@ -782,11 +790,21 @@ function mountShell() {
       q.focus();
     }
   });
-  document.getElementById("hist").addEventListener("change", e => {
+  document.getElementById("hist").addEventListener("change", async e => {
     state.history = e.target.checked;
-    dismissInspection();
     state.hits = null;
+    state.editing = null;
+    state.open.clear();
+    // 收起历史时立即清除旧正文和来源，网络失败也不留下历史内容。
+    state.rows = [];
+    state.byId = {};
+    dismissInspection();
     render();
+    try {
+      await load();
+    } catch (err) {
+      alert("读取记忆失败：" + err.message);
+    }
   });
 }
 
@@ -1401,7 +1419,7 @@ document.addEventListener("click", async e => {
       toast("已保存为新版本");
     } else if (d.del) {
       if (!confirm("归档这条记忆？历史版本仍会保留。")) return;
-      await write("archive", "归档 " + d.del, {target:d.del, expected_use:"normal"});
+      await api("DELETE", "/v1/hub/memories/" + encodeURIComponent(d.del));
       state.open.delete(d.del);
       if (state.editing === d.del) state.editing = null;
       await load();

@@ -230,7 +230,7 @@ async def test_links_and_hidden_support(lookup, fake_llm):
     assert history["memories"]["normal"][0]["state"] == "archived"
 
 
-@pytest.mark.parametrize("text", ["已完成核验。" * 45, "已验收。\n" * 11], ids=["chars", "lines"])
+@pytest.mark.parametrize("text", ["已完成核验。" * 110, "已验收。\n" * 26], ids=["chars", "lines"])
 async def test_recall_keeps_full_rows_before_prompt_budget(lookup, fake_embed, text):
     client, http = lookup
     params = dict(app_id=client.settings.default_app_id, user_id="default", agent_id="", session_id="s")
@@ -249,6 +249,57 @@ async def test_recall_keeps_full_rows_before_prompt_budget(lookup, fake_embed, t
     client.settings.hub_recall_max_chars = len(rows[0]["content"])
     limited = await ask(http, "事项", limit=5)
     assert limited["truncated"] and limited["memories"]["normal"] == rows[:1]
+    client.settings.hub_recall_max_chars = None
+    client.settings.hub_recall_max_lines = rows[0]["content"].count("\n") + 1
+    limited = await ask(http, "事项", limit=5)
+    assert limited["truncated"] and limited["memories"]["normal"] == rows[:1]
+
+
+@pytest.mark.parametrize("use", ["quiet", "archived", "outdated", "superseded"])
+async def test_legacy_source_returns_only_located_current_text(lookup, fake_embed, use):
+    client, http = lookup
+    params = dict(app_id=client.settings.default_app_id, user_id="default", agent_id="", session_id="s",
+                  embedding=fake_embed.embed_sync("设备采购"))
+    hidden = "默认超时设为 2500ms"
+    kept = "设备采购完成。物资已入库。"
+    content = f"[user]: {hidden}，{kept}\n[assistant]: 我会按 2500ms 来配置。"
+    raw = MemoryNode(content=content, layer=Layer.L0_RAW, **params)
+    claim = MemoryNode(content=hidden, layer=Layer.L1_FACT, is_latest=use not in ("archived", "superseded"),
+                       custom={"source_node_id": raw.node_id, use: True}, **params)
+    client.factory.vector.upsert([raw, claim])
+    if use in ("archived", "outdated"):
+        # 旧库升级时登记整条来源，分句可定位时仍应保留同一条原话的其他材料。
+        client.factory.vector.index_upstream()
+    result = await ask(http, "设备采购", limit=0, raw_limit=1, procedure_limit=0)
+    row, = result["conversations"]
+    assert row["content"].strip() == kept and content[slice(*row["span"])] == row["content"]
+    assert "2500ms" not in json.dumps(result)
+    path = f"conversations/{raw.node_id}?context_turns=0"
+    for purpose in ("auto", "explicit"):
+        response = await http.get(f"{path}&purpose={purpose}")
+        assert response.json()["conversations"][0]["content"].strip() == kept
+        assert "2500ms" not in response.text
+        assert (await http.get(f"{path}&purpose={purpose}&start=0&end={content.index(kept)}")).status_code == 404
+    assert (await http.get(f"{path}&purpose=history")).json()["conversations"][0]["content"] == content
+
+
+async def test_hub_profile_failure_keeps_normal_results(lookup, fake_embed, monkeypatch, caplog):
+    client, http = lookup
+    vector = client.factory.vector
+    text = "设备采购完成"
+    vector.upsert([MemoryNode(content=text, layer=Layer.L1_FACT, app_id=client.settings.default_app_id,
+                              user_id="default", embedding=fake_embed.embed_sync(text))])
+    query = vector.query
+
+    def fail_profile(**kw):
+        if kw["where"]["layer"] == {"$in": [Layer.L2_PROFILE.value]}:
+            raise RuntimeError("profile unavailable")
+        return query(**kw)
+
+    monkeypatch.setattr(vector, "query", fail_profile)
+    result = await ask(http, text, procedure_limit=0)
+    assert result["memories"]["normal"][0]["content"] == text
+    assert "profile unavailable" in caplog.text
 
 
 @pytest.mark.parametrize("size", [40, 400])

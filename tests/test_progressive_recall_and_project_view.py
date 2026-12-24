@@ -805,7 +805,8 @@ async def test_execution_signals_wired_across_agentica_claude_codex_and_sdk_with
                 await scan_file(hub, source="codex", path=cx_file, cursors=cursors, complete=True)
                 await scan_file(hub, source="claude-code", path=ordinary, cursors=cursors, complete=True)
             assert len(submitted) == 3
-            assert "tool_signals" not in submitted[-1]
+            assert "tool_signals" not in submitted[-1] and "tool_files" not in submitted[-1]
+            assert [p["tool_files"] for p in submitted[:2]] == [[], []]
             for payload in submitted:
                 assert not any(secret in json.dumps(payload) for secret in ("secretpass", "sk-proj-", "PRIVATE_INPUT"))
                 assert not any(word in json.dumps(payload["messages"]) for word in ("Auth failed", "unused import", "tool_calls"))
@@ -813,6 +814,7 @@ async def test_execution_signals_wired_across_agentica_claude_codex_and_sdk_with
 
             nodes = core.factory.vector.get_many({"layer": Layer.L0_RAW.value}, limit=20)
             assert len(nodes) == 6
+            assert sum("scene" in c["questions"] for c in core.factory.jev.calls) == 2
             traced = [n for n in nodes if n.custom.get("tool_signals")]
             assert len(traced) == 2 and all(n.custom["role"] == "user" for n in traced)
             assert all("tool_signals" not in n.custom["source"] for n in nodes)

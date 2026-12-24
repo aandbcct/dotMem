@@ -112,6 +112,7 @@ class HubWriteRequest(BaseModel):
     workspace_id: str | None = None
     branch: str | None = None
     tool_signals: list[dict] | None = None
+    tool_files: list[str] | None = None
     assistant_models: list[str] | None = None
     wait: bool = False
 
@@ -130,6 +131,16 @@ class HubWriteRequest(BaseModel):
     page: Annotated[StrictInt, Field(ge=1)] | None = None
     excerpt: Id | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_fields(cls, data):
+        # 原入口忽略附加字段。声明了档案操作的请求仍严格校验，不能静默降级。
+        if isinstance(data, dict) and not data.keys() & {
+            "mode", "source", "context", "requester_id", "span", "file_version", "page", "excerpt", *_PARAMETERS
+        }:
+            return {k: v for k, v in data.items() if k in cls.model_fields}
+        return data
+
     @model_validator(mode="after")
     def check_write(self):
         if self.mode in ("extract_file", "attach"):
@@ -147,11 +158,13 @@ class HubWriteRequest(BaseModel):
             raise ValueError("unexpected file parameters")
         if "mode" in self.model_fields_set and self.mode is None:
             raise ValueError("invalid write mode")
-        if self.content and self.messages:
+        if self.content and self.messages and (self.mode or self.source or self.context or self.requester_id):
             raise ValueError("content and messages are mutually exclusive")
         mode = self.mode if self.mode is not None else "auto"
         if self.mode is not None and not self.content.strip() and not self.messages:
             raise ValueError("shared write requires content or messages")
+        if self.tool_files is not None and (mode != "auto" or not self.source or not self.messages):
+            raise ValueError("tool_files requires a located automatic turn")
         if mode not in _ACTION_FIELDS:
             raise ValueError("invalid write mode")
         provided = self.model_fields_set & _PARAMETERS
@@ -268,7 +281,7 @@ def prepare_write(payload: dict) -> dict | None:
         result["memory_at"] = selected["at"]
     if result.get("mode") == "relink":
         result.update(before=payload["before"], after=payload["after"])
-    for field in ("replacement", "context", "tool_signals", "before", "after"):
+    for field in ("replacement", "context", "tool_signals", "tool_files", "before", "after"):
         if field in result:
             result[field] = _clean(payload[field])
     if "replacement" in result and not result["replacement"].strip():

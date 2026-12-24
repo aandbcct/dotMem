@@ -864,7 +864,8 @@ def test_build_turns_keeps_each_user_and_drops_orphan_answer() -> None:
         Message("user", "open", "s", None, 4, 5),
     ]
     done, open_turn = build_turns(messages)
-    assert [m["content"] for m in done[0].messages()] == ["a", "b", "answer"]
+    assert done[0].user == "a\nb"
+    assert [m.text for m in done[0].inputs] == ["a", "b"]
     assert open_turn is not None and open_turn.user == "open"
 
 
@@ -2026,7 +2027,9 @@ async def test_scan_keeps_boundary_without_forwarding_private_tool_arguments(tmp
                     cursors=CursorStore(tmp_path / "cursors.db"))
     (call,) = sent
     assert (call["workspace_id"], call["branch"]) == ("/w", "b")
-    assert call["messages"] == [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+    assert [m["role"] for m in call["messages"]] == ["user", "assistant", "assistant"]
+    assert call["messages"][1]["tool_calls"][0]["function"]["name"] == "Read"
+    assert call["messages"][-1]["content"] == "a"
     assert "tool_signals" not in call
 
 
@@ -2408,6 +2411,14 @@ async def test_memory_browser_groups_by_project_and_edits_through_versions(
             assert not any(r["id"] == fact_id for r in rows)
             gone = await remote.relay("GET", f"/v1/hub/memories/{fact_id}?purpose=history")
             assert gone["state"] == "archived"
+            history = (await remote.relay("GET", "/v1/hub/memories?purpose=history"))["memories"]
+            versions = {row["id"]: row for row in history}
+            assert versions[fact_id]["deleted"]
+            assert versions[proc_id]["superseded_by"] == [edited["memory_id"]]
+            await remote.relay("DELETE", f"/v1/hub/memories/{chat_raw}")
+            assert chat_raw not in {r["id"] for r in await remote.list_memories()}
+            history = (await remote.relay("GET", "/v1/hub/memories?purpose=history"))["memories"]
+            assert next(r for r in history if r["id"] == chat_raw)["deleted"]
 
             with pytest.raises(httpx.HTTPStatusError) as stale:
                 await remote.relay("PUT", f"/v1/hub/memories/{proc_id}", {"content": "x"})
@@ -3487,7 +3498,7 @@ def test_remember_writes_through_the_core_without_a_user_id(tmp_path: Path, monk
     assert out.exit_code == 0, out.output
     assert [s["content"] for s in sent] == ["我在开发 super agent"]
     assert sent[0]["request_id"].startswith("hub-cli:")
-    assert sent[0]["mode"] == "remember" and sent[0]["wait"]
+    assert sent[0]["mode"] == "remember" and sent[0]["wait"] is False
     assert sent[0]["source"]["role"] == "user"
     assert "user_id" not in sent[0]
     assert json.loads(out.output)["status"] == "pending"
@@ -4579,10 +4590,10 @@ state.byId = Object.fromEntries(state.rows.map(r => [r.id, r]));
 const raw = state.rows[0];
 const fact = { ...state.rows[1], assistant_models: ["model-one", "model-two"] };
 const attributedRaw = { ...raw, assistant_models: ["model-one", "model-two"] };
-if (!card(fact).includes('aria-label="编辑记忆"') || !card(fact).includes('aria-label="归档记忆"')) throw new Error("collapsed fact actions missing");
+if (!card(fact).includes('aria-label="编辑记忆"') || !card(fact).includes('aria-label="删除记忆"')) throw new Error("collapsed fact actions missing");
 if (card(fact).includes("model-one") || card(fact).includes("model-two")) throw new Error("model name leaked to derived card");
 if (!card(attributedRaw).includes("model-one") || !card(attributedRaw).includes("model-two")) throw new Error("raw model provenance missing");
-if (card(raw).includes("data-edit") || card(raw).includes("data-del")) throw new Error("raw is evidence, not a fact target");
+if (card(raw).includes("data-edit") || !card(raw).includes("data-del")) throw new Error("raw should be deletable, not editable");
 if (/data-(edit|del)=/.test(card({ ...fact, is_latest: false }))) throw new Error("history exposes mutations");
 if (card(raw).includes('class="model-meta"')) throw new Error("unattributed model displayed");
 
@@ -4815,8 +4826,7 @@ async def test_agentica_skips_automated_turns_cron_sources_and_compact_preambles
 
     t1_msgs = written[0]["messages"]
     assert t1_msgs == [
-        {"role": "user", "content": "把 gpt-6.1-sol 换成 gpt-5.4"},
-        {"role": "user", "content": "限流控制在 45 QPM"},
+        {"role": "user", "content": "把 gpt-6.1-sol 换成 gpt-5.4\n限流控制在 45 QPM"},
         {"role": "assistant", "content": "已切换为 gpt-5.4 并按 45 QPM 限流。"},
     ]
     assert "tool_signals" not in written[0]

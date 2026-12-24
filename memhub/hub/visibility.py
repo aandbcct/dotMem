@@ -1,12 +1,11 @@
 """统一 Hub 详情、列表、取证与召回的公开字段和用途。"""
 from __future__ import annotations
 
+import re
 import time
 from typing import Literal
 
-from fastapi import HTTPException
-
-from memhub.retrieval.hybrid_engine import _valid_at
+from memhub.retrieval.hybrid_engine import _compact_span, _valid_at
 from memhub.retrieval.reader import Reader
 from memhub.types import Layer, MemoryNode, MemoryStatus
 
@@ -158,6 +157,8 @@ def attach_entities(row, edges):
 
 
 def detail(vector, node, view, purpose, limit, cursor):
+    from fastapi import HTTPException
+
     if view == "exact":
         if not available(vector, [node], purpose):
             raise HTTPException(404, "memory not found")
@@ -189,13 +190,39 @@ def detail(vector, node, view, purpose, limit, cursor):
             "next_cursor": versions[limit - 1].node_id if len(versions) > limit else None}
 
 
-def fragments(vector, node, purpose, start=None, end=None, *, batch=None):
+def _legacy_blocks(content, retired):
+    """只认完整旧措辞所在的分句。无法定位的改写不能按猜测放行。"""
+    claims = {_compact_span(text).strip("，,。！？.!?；;") for text in retired}
+    remaining = claims.copy()
+    # 旧批次没有引用坐标，助手和工具的改述无法可靠对应到用户分句。
+    blocked = []
+    user_turn = True
+    for match in re.finditer(r"[^，,。！？.!?\n；;]+[，,。！？.!?\n；;]*", content):
+        clause = match.group().strip()
+        if role := re.match(r"^\[(\w+)\]:\s*", clause):
+            user_turn = role[1] == "user"
+            clause = clause[role.end():]
+        if not user_turn:
+            blocked.append(match.span())
+            continue
+        text = _compact_span(clause).strip("，,。！？.!?；;")
+        found = {claim for claim in claims if claim and claim in text}
+        # 同一来源其余分句可能复述了旧句的一部分。
+        if found or (text and any(text in claim for claim in claims)):
+            blocked.append(match.span())
+            remaining -= found
+    return [(0, len(content))] if remaining else blocked
+
+
+def fragments(vector, node, purpose, start=None, end=None, *, batch=None, retired=None):
     """先按固定版的证据区间扣除不可见部分，再切原文，保留原坐标。"""
     if not visible(node, purpose):
         return []
     left = start if start is not None else 0
     right = end if end is not None else len(node.content)
     if not 0 <= left < right <= len(node.content):
+        from fastapi import HTTPException
+
         raise HTTPException(422, "invalid source span")
     custom = node.custom or {}
     source = custom.get("source", {})
@@ -203,6 +230,8 @@ def fragments(vector, node, purpose, start=None, end=None, *, batch=None):
     if custom.get("maintenance") and purpose != "history" and not (purpose == "explicit" and start is not None):
         blocked.extend(custom.get("instructions", [[0, len(node.content)]]))
     if purpose != "history":
+        if retired:
+            blocked.extend(_legacy_blocks(node.content, retired.values()))
         claims = vector.source_claims(node.node_id) if batch is None else batch[0][node.node_id]
         refs = source.get("references") or []
         ids = [claim["memory_id"] for claim in [*claims, *refs]]
@@ -215,6 +244,9 @@ def fragments(vector, node, purpose, start=None, end=None, *, batch=None):
         selected = available(vector, targets.values(), purpose) if purpose == "explicit" and start is not None else {}
         for claim in claims:
             mid = claim["memory_id"]
+            # 升级时旧库仅登记整段，本条失效措辞已按上面的分句定位处理。
+            if retired and mid in retired and claim["span"] == [0, len(node.content)]:
+                continue
             if mid not in allowed and not (mid in selected and claim["span"] == [left, right]):
                 blocked.append(claim["span"])
         for ref in refs:

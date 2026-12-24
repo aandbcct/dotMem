@@ -239,3 +239,46 @@ await click("更正");
 assert.deepEqual(call,{mode:"correct",target:"V",expected_use:"outdated",replacement:"新的说法"});
 """, encoding="utf-8")
     subprocess.run(["node", str(harness)], check=True, capture_output=True, text=True, encoding="utf-8")
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="页面脚本需要 Node")
+def test_ui_history_reload_and_local_token_link(tmp_path):
+    html = (Path(__file__).parents[1] / "memhub/hub/ui.html").read_text(encoding="utf-8")
+    script = html.split("<script>")[1].split("</script>")[0]
+    harness = tmp_path / "history.mjs"
+    harness.write_text("""
+import assert from "node:assert/strict";
+const storage = new Map(), handlers = {};
+const panel = {innerHTML:"", addEventListener(k, fn) { handlers[k] = fn; }};
+globalThis.document = {getElementById: () => panel, addEventListener() {}};
+globalThis.location = {hash:"", hostname:"127.0.0.1"};
+globalThis.sessionStorage = {getItem: k => storage.get(k), setItem: (k,v) => storage.set(k,v)};
+globalThis.history = {replaceState() {}};
+globalThis.alert = msg => { throw Error(msg); };
+""" + script + """
+location.hash = "#token=local";
+state.token = readToken();
+const paths = [];
+globalThis.fetch = async path => {
+  paths.push(path);
+  const identity = {instance_id:"one", scope:{user_id:"default",agent_id:"",app_id:"default"},
+                    capabilities:["shared_memory"]};
+  return {ok:true, json: async () => path.endsWith("identity") ? identity :
+    {memories:path.endsWith("?purpose=history") ? [{id:"past"}] : []}};
+};
+mountShell();
+render = () => {};
+await load();
+assert.equal(storage.get("hub-instance"), "one");
+await handlers.change({target:{checked:true}});
+assert.ok(state.byId.past);
+const leaving = handlers.change({target:{checked:false}});
+assert.equal(state.byId.past, undefined);
+await leaving;
+assert.deepEqual(paths, ["/v1/hub/identity","/v1/hub/memories","/v1/hub/memories?purpose=history","/v1/hub/memories"]);
+connected = false;
+location.hostname = "remote";
+state.token = readToken();
+await assert.rejects(load(), /重新打开/);
+""", encoding="utf-8")
+    subprocess.run(["node", str(harness)], check=True)

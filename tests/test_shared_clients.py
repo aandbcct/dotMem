@@ -128,15 +128,22 @@ async def test_cli_mcp_same_hub(home, monkeypatch):
             assert response.exit_code == 0, (response.output, response.exception)
             return json.loads(response.output)
 
-        saved = await asyncio.to_thread(cli, "remember", "青禾周五试用。")
+        saved = await asyncio.to_thread(cli, "remember", "--wait", "青禾周五试用。")
         assert saved["result"]["outcome"] == "saved", saved
         first = saved["result"]["changes"][0]["memory_id"]
         automatic = await asyncio.to_thread(CliRunner().invoke, hub_app, hook, input=prompt)
         context = json.loads(automatic.output)["hookSpecificOutput"]["additionalContext"]
         assert "青禾周五试用" in context and "locator=" in context
         assert await asyncio.to_thread(cli, "write-status", saved["request_id"]) == saved
-        assert await asyncio.to_thread(cli, "remember", "青禾周五试用。", "--retry", saved["request_id"]) == saved
+        assert await asyncio.to_thread(cli, "remember", "--wait", "青禾周五试用。", "--retry", saved["request_id"]) == saved
         other = await asyncio.to_thread(cli, "remember", "设备采购已经完成。")
+        assert other["status"] == "pending"
+        async with HubClient.from_config(root) as local:
+            deadline = time.monotonic() + 30
+            while other["status"] in {"pending", "running"}:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.05)
+                other = await local.write_status(other["request_id"])
         second = other["result"]["changes"][0]["memory_id"]
         monkeypatch.chdir(dirs[1])
 
@@ -168,10 +175,10 @@ async def test_cli_mcp_same_hub(home, monkeypatch):
             assert original["conversations"][0]["content"] == "青禾周五试用。"
             reason = await local_client.get_conversation(current["source_ids"][0], purpose="history", context_turns=0)
             assert reason["conversations"][0]["content"] == "改到周六"
-        clash = await asyncio.to_thread(cli, "memory-update", first, "青禾周日试用。")
+        clash = await asyncio.to_thread(cli, "memory-update", "--receipt", first, "青禾周日试用。")
         assert clash["result"]["outcome"] == "conflict"
         assert clash["success"] is False
-        archive = await asyncio.to_thread(cli, "memory-delete", current["memory_id"])
+        archive = await asyncio.to_thread(cli, "memory-delete", "--receipt", current["memory_id"])
         assert archive["result"]["outcome"] == "saved" and archive["success"] is True
 
         # 普通读写可直连远端，同步控制和 SSH 转发仍只访问本机的运行地址。
@@ -181,6 +188,8 @@ async def test_cli_mcp_same_hub(home, monkeypatch):
             env.setenv("MEMHUB_HUB_INSTANCE_ID", "other")
             assert resolve_hub_config(root).instance_id == "other"
             target = home / "合成同步目录"
+            from memhub.cli.hub import daemon_status
+            assert (await asyncio.to_thread(daemon_status, root))["writes"]["done"] > 0
             connected = await asyncio.to_thread(cli, "connect", "dir", str(target))
             assert connected["first_sync"]["pushed"] > 0
             heads = await asyncio.to_thread(cli, "relay", "GET", "/v1/hub/log/heads")

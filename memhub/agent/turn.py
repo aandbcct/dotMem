@@ -38,6 +38,7 @@ class SourceTurn:
         self.claims = vector.claim_sets([r.node_id for r in raws], support_only=True)
         self.known = vector.get_by_ids([c["memory_id"] for cs in self.claims.values() for c in cs])
         self.parts = []
+        self.procedure_ids = []
         self.shared = dict(request_id=payload["request_id"], mode=payload["mode"],
                            source_ids=list(self.claims), span=self.selected, evidence=[])
         if payload.get("requester_id"):
@@ -317,12 +318,14 @@ class SourceTurn:
             if "memory_id" in part:
                 mid = part["memory_id"]
                 changes[mid] = dict(memory_id=mid, fact_id=part.pop("fact_id"))
+        for mid in self.procedure_ids:
+            changes[mid] = dict(memory_id=mid, fact_id=mid)
         ambiguous = self.shared.pop("unlocated", False) or any(p["outcome"] == "ambiguous" for p in self.parts)
         result = dict(outcome="ambiguous" if ambiguous else "saved" if changes else "raw",
                       changes=list(changes.values()))
         if len(self.parts) > 1 or self.raws[0].custom["source"].get("kind") == "file":
             result["parts"] = self.parts
-        if not ambiguous and self.parts and all(p.get("reused") for p in self.parts):
+        if not ambiguous and not self.procedure_ids and self.parts and all(p.get("reused") for p in self.parts):
             result["reused"] = True
         self.shared["result"] = result
         return self.shared

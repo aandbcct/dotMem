@@ -173,3 +173,13 @@ def test_denied_spans_follow_server_cleaning():
                    dict(denied_spans=[[0, len(text)+1]])):
         with pytest.raises(ValidationError):
             _prepare(dict(body, messages=[dict(message, **fields)]))
+
+
+def test_legacy_optional_fields_do_not_relax_archive_operations():
+    body = {"request_id": "compat", "content": "说明", "extra_info": "旧工具扩展字段",
+            "messages": [{"role": "user", "content": "进度已更新"}]}
+    accepted = _prepare(body)
+    assert accepted["content"] == "说明" and accepted["messages"] == body["messages"]
+    assert "extra_info" not in accepted
+    with pytest.raises(ValidationError):
+        _prepare({**SINGLE, "mode": "remember", "extra_info": "新请求仍严格校验"})

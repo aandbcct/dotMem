@@ -122,12 +122,12 @@ def load_or_create_runtime_token(
     *,
     token: str | None = None,
 ) -> str:
-    """Return the Core bearer token, creating its 0600 file once."""
+    """未指定时保留原密钥，显式指定时在服务持锁后轮换。"""
     path = _token_path(hub_dir)
-    if path.is_file():
+    if token is None and path.is_file():
         value = path.read_text(encoding="utf-8").strip()
-        if not value or (token is not None and token != value):
-            raise RuntimeError("Hub token mismatch")
+        if not value:
+            raise RuntimeError("empty Hub token")
         return value
     value = token or secrets.token_urlsafe(32)
     tmp = path.with_suffix(".tmp")

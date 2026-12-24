@@ -7,10 +7,11 @@ import asyncio
 import json
 import os
 import secrets
+import sqlite3
 import time
 import uuid
 from collections import Counter, deque
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, closing
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
@@ -129,28 +130,55 @@ UI_PAGE = Path(__file__).with_name("ui.html")
 
 
 def _instance_id(root: Path, client: MemoryClient | None) -> str:
-    """只在独占锁内建立新档案，不能先打开存储或覆盖旧实例的身份。"""
+    """独占锁内识别新目录、上游实例和已标记档案。"""
     path = root / "instance-id"
     marker = root / "shared-memory.json"
     expected = os.environ.get("MEMHUB_HUB_INSTANCE_ID")
     if expected is not None and (not expected or expected.strip() != expected):
         raise RuntimeError("invalid Hub instance id")
+    value = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+    if path.exists() and (not value or (expected and expected != value)):
+        raise RuntimeError("Hub instance mismatch")
     if marker.exists():
         info = json.loads(marker.read_text(encoding="utf-8"))
-        value = path.read_text(encoding="utf-8").strip() if path.exists() else ""
-        if not value or info != {"format": 1, "instance_id": value} or (expected and expected != value):
+        if not value or info != {"format": 1, "instance_id": value}:
             raise RuntimeError("shared memory format or instance mismatch")
         return value
 
-    # 登录服务和钩子可能先于首次启动运行。只允许这些客户端文件，旧库仍须先盘点。
-    opened = Path(client.settings.storage_dir).resolve() if client is not None else None
-    for entry in root.iterdir():
-        if entry.name in {"hub.lock", "logs", "config.yaml", "cursors.db", "locks", "pending", "hub.json"} or entry == opened:
-            continue
-        raise RuntimeError("unrecognized Hub data directory; inventory before import")
-    value = expected or str(uuid.uuid4())
-    path.write_text(value + "\n", encoding="utf-8")
-    marker.write_text(json.dumps({"format": 1, "instance_id": value}), encoding="utf-8")
+    if value:
+        # 上游没有格式标记。只读核对队列、版本日志和记忆集合，不能把残缺副本初始化为空库。
+        try:
+            with closing(sqlite3.connect((root / "hub.db").as_uri() + "?mode=ro", uri=True)) as jobs:
+                jobs.execute("SELECT request_id,status,payload FROM hub_writes LIMIT 0")
+            store = root / "store"
+            with closing(sqlite3.connect((store / "versions.db").as_uri() + "?mode=ro", uri=True)) as log:
+                log.execute("SELECT id,scope,epoch,payload,done FROM plans LIMIT 0")
+                if log.execute("SELECT 1 FROM sqlite_master WHERE name='fact_versions'").fetchone():
+                    raise RuntimeError("shared memory marker missing; inventory before import")
+                if not log.execute("SELECT value FROM meta WHERE key='origin'").fetchone():
+                    raise RuntimeError("missing store identity; inventory before import")
+            chroma = store / "chroma/chroma.sqlite3"
+            with closing(sqlite3.connect(chroma.as_uri() + "?mode=ro", uri=True)) as db:
+                if not db.execute("SELECT id FROM collections WHERE name='memories'").fetchone():
+                    raise RuntimeError("missing memory collection; inventory before import")
+        except sqlite3.Error as exc:
+            raise RuntimeError("unrecognized Hub data directory; inventory before import") from exc
+    else:
+        # 调用方已打开的独立存储可以和输入文件共存；服务自己打开时仍拒绝未知库。
+        opened = Path(client.settings.storage_dir).resolve() if client is not None else None
+        allowed = {"hub.lock", "logs", "config.yaml", "cursors.db", "locks", "pending",
+                   "hook-recall", "project-views", "hub.json", DIGEST_AT_NAME}
+        for entry in root.iterdir():
+            if entry.name in allowed or entry == opened:
+                continue
+            if opened and entry.is_file() and entry.suffix == ".jsonl":
+                continue
+            raise RuntimeError("unrecognized Hub data directory; inventory before import")
+        value = expected or str(uuid.uuid4())
+        path.write_text(value + "\n", encoding="utf-8")
+    tmp = marker.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"format": 1, "instance_id": value}), encoding="utf-8")
+    os.replace(tmp, marker)
     return value
 
 
@@ -289,31 +317,31 @@ def _select_project_conventions(nodes: list[MemoryNode]) -> list[MemoryNode]:
 
 def _source_ids_for_claim(node: MemoryNode) -> set[str]:
     custom = node.custom or {}
-    return {str(s) for s in [custom.get("source_node_id"), *(custom.get("source_ids") or [])] if s}
+    ids = custom.get("raw_source_ids", custom.get("source_ids")) or []
+    return {str(s) for s in [custom.get("source_node_id"), *ids] if s}
 
 
-def retired_claims_by_source(
+def _retired_index(
     nodes: list[MemoryNode], raw_ids: set[str] | None = None
-) -> dict[str, list[str]]:
-    """Superseded or archived wording of a raw dialogue, keyed by L0 id.
-
-    A current head is the live conclusion, including an ``ADD_NEGATE`` head.
-    Only non-latest versions and archived deletes are retired.
-    """
-    retired: dict[str, list[str]] = {}
+) -> dict[str, dict[str, str]]:
+    """按旧原话来源索引失效及停用措辞，供服务内部定位，不随召回下发。"""
+    retired: dict[str, dict[str, str]] = {}
     for node in nodes:
-        custom = node.custom or {}
-        if node.is_latest and not custom.get("archived"):
-            continue
-        text = node.content.strip()
-        if not text:
+        if node.is_latest and visibility.use(node) == "normal":
             continue
         refs = _source_ids_for_claim(node)
         if raw_ids is not None:
             refs &= raw_ids
         for rid in refs:
-            retired.setdefault(rid, []).append(node.content)
+            retired.setdefault(rid, {})[node.node_id] = node.content
     return retired
+
+
+def retired_claims_by_source(
+    nodes: list[MemoryNode], raw_ids: set[str] | None = None
+) -> dict[str, list[str]]:
+    index = _retired_index([node for node in nodes if node.content.strip()], raw_ids)
+    return {rid: list(claims.values()) for rid, claims in index.items()}
 
 
 class _RetiredClaimsIndex:
@@ -321,13 +349,13 @@ class _RetiredClaimsIndex:
 
     def __init__(self) -> None:
         self._lock = Lock()
-        self._snapshot: tuple[int, set[str]] | None = None
+        self._snapshot: tuple[int, dict[str, dict[str, str]]] | None = None
 
-    def get(self, client: MemoryClient, raws) -> set[str]:
-        # 新原话按证据区间裁剪，只有没有位置的旧原话才需要整段屏蔽。
+    def get(self, client: MemoryClient, raws) -> dict[str, dict[str, str]]:
+        # 新原话有证据区间，旧原话沿用反向来源索引。
         raw_ids = {n.node_id for n in raws if n.layer == Layer.L0_RAW and not (n.custom or {}).get("source")}
         if not raw_ids:
-            return set()
+            return {}
         vector = client.factory.vector
         with self._lock:
             generation = vector.generation
@@ -339,13 +367,20 @@ class _RetiredClaimsIndex:
                     statuses=[MemoryStatus.ACTIVE],
                     layers=[Layer.L1_FACT, Layer.L2_PROFILE],
                 )
-                # Version plans set is_latest=False for both replacement and archive.
-                where["is_latest"] = False
+                where["$or"] = [{"is_latest": False}, {"quiet": True}, {"outdated": True}, {"archived": True}]
                 nodes = vector.get_metadata_nodes(where)
                 record_cache_rebuild(after_write=self._snapshot is not None)
-                self._snapshot = generation, {rid for node in nodes for rid in _source_ids_for_claim(node)}
+                self._snapshot = generation, _retired_index(nodes)
             _, by_source = self._snapshot
-        return raw_ids & by_source
+            # 旧库没有句内位置。仅在实际命中该来源时按需补齐失效措辞，不读向量。
+            selected = {rid: by_source[rid] for rid in raw_ids if rid in by_source}
+            missing = {mid for claims in selected.values() for mid, text in claims.items() if not text}
+            if missing:
+                for node in vector.get_many({"node_id": {"$in": list(missing)}}, limit=None):
+                    for rid in _source_ids_for_claim(node):
+                        if rid in by_source and node.node_id in by_source[rid]:
+                            by_source[rid][node.node_id] = node.content
+            return selected
 
 
 def _hub_readable(node: MemoryNode, app_id: str) -> bool:
@@ -481,6 +516,10 @@ def create_hub_app(
                 raise RuntimeError(f"another MemHub Core already owns {root}") from exc
             # 在此校验目录格式，持锁后才可初始化身份。
             cfg = sync if sync is not None else load_sync_config(root)
+            if client is None:
+                config = settings or hub_settings(root)
+                if Path(config.storage_dir).resolve() != root / "store":
+                    raise RuntimeError("Hub store must be inside the locked directory")
             app.state.instance_id = _instance_id(root, client)
             resolved_key = load_or_create_runtime_token(root, token=api_key)
             app.state.api_key = resolved_key
@@ -493,9 +532,6 @@ def create_hub_app(
             stack.callback(unpublish_runtime, app.state.instance_id, os.getpid(), root)
             core_client = client
             if core_client is None:
-                config = settings or hub_settings(root)
-                if Path(config.storage_dir).resolve() != root / "store":
-                    raise RuntimeError("Hub store must be inside the locked directory")
                 token = _opening_hub_store.set(root / "store")
                 try:
                     core_client = MemoryClient(settings=config)
@@ -894,13 +930,11 @@ def create_hub_app(
             for n in selected:
                 is_anchor = n.node_id == anchor.node_id
                 mode = purpose if is_anchor else "auto"
-                if n.node_id in retired and mode != "history":
-                    continue
                 raw_ws = str((n.custom or {}).get("workspace_id") or "")
                 if raw_ws not in canon:
                     canon[raw_ws] = canonical_workspace(raw_ws)
                 for row in visibility.fragments(vector, n, mode, start if is_anchor else None,
-                                                end if is_anchor else None):
+                                                end if is_anchor else None, retired=retired.get(n.node_id)):
                     out.append(dict(row, is_anchor=is_anchor, workspace_id=canon[raw_ws]))
             return out
 
@@ -1046,8 +1080,8 @@ def create_hub_app(
         return UI_PAGE.read_text(encoding="utf-8")
 
     @app.get("/v1/hub/memories", dependencies=[Depends(verify)])
-    async def list_memories():
-        """列出当前可自动使用的条目，历史需单独点名。"""
+    async def list_memories(purpose: Literal["auto", "history"] = "auto"):
+        """默认仅列出当前可用条目，本人明确查看历史时返回完整版本列表。"""
         core_client: MemoryClient = app.state.client
         nodes = await asyncio.to_thread(
             core_client.factory.vector.get_many,
@@ -1060,13 +1094,15 @@ def create_hub_app(
             None,
         )
         def rows():
+            if purpose == "history":
+                return browse_rows(nodes)
             retired = app.state.retired_claims.get(core_client, nodes)
             result = []
             for n in visibility.available(core_client.factory.vector, nodes, "auto").values():
                 if n.layer == Layer.L0_RAW:
-                    if n.node_id in retired:
-                        continue
-                    fragments = visibility.fragments(core_client.factory.vector, n, "auto")
+                    fragments = visibility.fragments(
+                        core_client.factory.vector, n, "auto", retired=retired.get(n.node_id)
+                    )
                     if not fragments:
                         continue
                     n.content = " … ".join(row["content"] for row in fragments)

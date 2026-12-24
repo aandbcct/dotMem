@@ -145,6 +145,8 @@ async def _process(client, scope, payload):
     key = "hub:" + hashlib.sha256(json.dumps(operation, sort_keys=True).encode()).hexdigest()
     if mode == "auto" and payload.get("raw_only"):
         refs = {k: payload[k] for k in ("source", "context", "requester_id") if k in payload}
+        if "tool_files" in payload:
+            refs.update({k: payload[k] for k in ("tool_files", "workspace_id", "branch") if k in payload})
         return {"outcome": "raw", "changes": [], "_payload_refs": dict(refs, raw_ids=ids, mode=mode)}
     saved = vector.completed_request(key)
     if saved:
@@ -155,11 +157,22 @@ async def _process(client, scope, payload):
         writer = client.writer.inner if client.mode == "dual" else client.writer
         turn = SourceTurn(vector, raws, payload, key, span)
         primary = next((r for r in raws if r.custom["role"] == "user"), raws[0])
+        # 先沿原工程日志提交，再由整轮回执收口。故障重排、换号重扫均复用同一组来源键。
+        procedure = None
+        if (mode == "auto" and payload.get("tool_files") is not None and client.procedures is not None
+                and not any(r.custom["source"].get("denied_spans") for r in raws)):
+            procedure = await client.procedures.write(
+                messages=[{"role": r.custom["role"], "content": r.content} for r in raws],
+                raw=primary, sources=raws, request_id=key, files=payload["tool_files"],
+                workspace_id=payload.get("workspace_id"), branch=payload.get("branch"),
+                tool_signals=primary.custom.get("tool_signals"),
+            )
+            turn.procedure_ids = procedure.node_ids
         node_ids, _, _ = await writer.agent.run_system1(
             content=primary.content, raw_node=primary, source_node_ids=ids,
             request_id=payload["request_id"], turn=turn,
         )
-        if client.mode == "dual" and node_ids:
+        if client.mode == "dual" and (node_ids or (procedure and procedure.committed)):
             client.factory.cache.enqueue_s2_task(user_id=scope[1], app_id=scope[0], agent_id=scope[2])
         return turn.shared["result"]
     target = vector.get(payload["target"]) if payload.get("target") else None

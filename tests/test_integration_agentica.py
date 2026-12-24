@@ -192,7 +192,11 @@ def test_workspace_forwards_all_native_public_methods() -> None:
         for parameter_name, native_parameter in native_signature.parameters.items():
             adapter_parameter = adapter_signature.parameters[parameter_name]
             assert adapter_parameter.kind == native_parameter.kind
-            assert adapter_parameter.default == native_parameter.default
+            # 保留原版 MemHub 对外默认条数，Agentica 新版原生默认值为 3。
+            if name == "get_relevant_experiences" and parameter_name == "limit":
+                assert adapter_parameter.default == 5
+            else:
+                assert adapter_parameter.default == native_parameter.default
 
 
 async def test_get_agentica_memory_backend_returns_workspace() -> None:

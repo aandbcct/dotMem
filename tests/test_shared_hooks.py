@@ -304,3 +304,68 @@ async def test_idle_turn_with_id_waits_for_final(tmp_path, host):
         append(path, row(host, "assistant", "已完成", 3, final=True))
         assert await scan_file(writer, source=host, path=path, cursors=cursors, idle_seconds=0) == 1
     assert [m["content"] for m in writer.sent[0]["messages"]] == ["查进度", "已完成"]
+
+@pytest.mark.parametrize("host,deferred", [("codex", False), ("claude-code", True)])
+async def test_tool_turn_keeps_each_source_and_writes_one_procedure(
+    tmp_path, host, deferred, fake_embed, fake_llm, fake_jev,
+):
+    from memhub.client import MemoryClient
+    from memhub.hub.client import HubClient
+    from memhub.hub.server import create_hub_app
+
+    path = tmp_path / "session.jsonl"
+    args = {"path": "ledger/db.py", "stdin": "不可上传的输入"}
+    if host == "codex":
+        append(path, {"type": "session_meta", "payload": {
+            "id": "s", "cwd": str(tmp_path), "git": {"branch": "feature"}}})
+        step = {"type": "response_item", "payload": {
+            "type": "function_call", "name": "Read", "call_id": "r", "arguments": json.dumps(args)}}
+    else:
+        step = row(host, "assistant", [{"type": "tool_use", "name": "Read", "id": "r", "input": args}], 3)
+        step.update(cwd=str(tmp_path), gitBranch="feature")
+    append(path, row(host, "user", "检查数据库", 1), row(host, "user", "使用 WAL", 2), step,
+           row(host, "assistant", "执行 PRAGMA journal_mode 校验。", 4, final=True))
+    writer = Writer()
+    with CursorStore(tmp_path) as cursors:
+        assert await scan_file(writer, source=host, path=path, cursors=cursors, raw_only=deferred) == 1
+    payload, = writer.sent
+    assert [m["message"] for m in payload["messages"]] == ["id-1", "id-2", "id-4"]
+    assert payload["tool_files"] == ["ledger/db.py"]
+    assert "不可上传的输入" not in json.dumps(payload, ensure_ascii=False)
+
+    fake_llm.responses["json"] = {"candidates": [{
+        "task": "验证 WAL", "solution": "执行 PRAGMA journal_mode 校验。", "search_keys": ["journal_mode"],
+    }]}
+    fake_llm.responses["extract"] = {"facts": [{
+        "message": 2, "quote": "使用 WAL", "content": "使用 WAL", "type": "decision",
+    }]}
+    fake_jev.responses = {"scene": "CODING", "0:action": "ADD_SUPPLEMENT"}
+    core = MemoryClient(storage_dir=str(tmp_path / "store"), mode="system1", embed=fake_embed,
+                        llm=fake_llm, jev=fake_jev)
+    app = create_hub_app(api_key="test", hub_dir=tmp_path / "hub", client=core, settings=core.settings)
+    async with app.router.lifespan_context(app):
+        async with HubClient(base_url="http://hub", api_key="test", transport=httpx.ASGITransport(app=app)) as hub:
+            receipt = await hub.write(**payload, wait=True)
+            if deferred:
+                assert receipt["result"]["outcome"] == "raw"
+                assert not fake_llm.calls and not fake_jev.calls
+                await hub.extract_raw()
+                receipt = await app.state.queue.wait(payload["request_id"])
+            assert receipt["status"] == "done"
+            vector = core.factory.vector
+            facts = [vector.get(c["memory_id"]) for c in receipt["result"]["changes"]]
+            assert {n.kind for n in facts} == {"procedure", "decision"}
+            method = next(n for n in facts if n.kind == "procedure")
+            detail = method.custom["procedure"]
+            assert (detail["branch"], detail["files"]) == ("feature", ["ledger/db.py"])
+            assert detail["workspace_id"]
+            sources = [vector.get(sid).custom["source"]["message"] for sid in method.custom["source_ids"]]
+            assert sources == ["id-1", "id-2", "id-4"]
+            assert next(n for n in facts if n.kind == "decision").custom["source_ids"] == method.custom["source_ids"][1:2]
+            counts = len(fake_llm.calls), len(fake_jev.calls)
+            assert counts[0] == 2
+            for key in (payload["request_id"], "rescan"):
+                replay = await hub.write(**dict(payload, request_id=key, raw_only=False), wait=True)
+                assert replay["result"]["changes"] == receipt["result"]["changes"]
+            assert (len(fake_llm.calls), len(fake_jev.calls)) == counts
+    await core.aclose()

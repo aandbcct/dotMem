@@ -257,7 +257,7 @@ class MemHubWorkspace:
         return self._format_recall(kept, query, header="## Memory")
 
     async def get_relevant_experiences(
-        self, query: str = "", limit: int = 3, session_id: Optional[str] = None
+        self, query: str = "", limit: int = 5, session_id: Optional[str] = None
     ) -> str:
         # 会话号用于原生快照，MemHub 的长期记忆仍按用户和应用跨会话检索。
         if not self._use_experiences or not query:

@@ -151,8 +151,10 @@ async def test_sdk_cannot_reopen_hub(tmp_path, fake_embed, fake_llm, fake_jev):
     await independent.aclose()
 
 
-async def test_preset_instance_rejects_new_token_and_keeps_sync(tmp_path, monkeypatch, fake_embed, fake_llm, fake_jev):
+async def test_preset_instance_rotates_token_and_keeps_sync(tmp_path, monkeypatch, fake_embed, fake_llm, fake_jev):
     monkeypatch.setenv("MEMHUB_HUB_INSTANCE_ID", "preset")
+    for name in ("hook-recall", "project-views"):
+        (tmp_path / name).mkdir()
     core = MemoryClient(storage_dir=str(tmp_path / "store"), mode="system1",
                         embed=fake_embed, llm=fake_llm, jev=fake_jev)
     try:
@@ -160,14 +162,18 @@ async def test_preset_instance_rejects_new_token_and_keeps_sync(tmp_path, monkey
         async with app.router.lifespan_context(app):
             assert app.state.instance_id == "preset"
         assert not (tmp_path / "runtime.json").exists()
-        wrong = create_hub_app(hub_dir=tmp_path, api_key="different")
-        with pytest.raises(RuntimeError, match="token mismatch"):
-            async with wrong.router.lifespan_context(wrong):
-                pytest.fail("不能覆盖原密钥")
-        assert (tmp_path / "runtime-token").read_text().strip() == "synthetic"
+        rotated = create_hub_app(hub_dir=tmp_path, client=core, api_key="different")
+        async with rotated.router.lifespan_context(rotated):
+            assert rotated.state.api_key == "different"
+            with pytest.raises(RuntimeError, match="already owns"):
+                async with app.router.lifespan_context(app):
+                    pytest.fail("第二个服务不能覆盖运行中的密钥")
+        assert (tmp_path / "runtime-token").read_text().strip() == "different"
+        app = create_hub_app(hub_dir=tmp_path, client=core)
         target = tmp_path / "cloud"
         (tmp_path / "hub.json").write_text(json.dumps({"sync": {"kind": "dir", "target": str(target)}}))
         async with app.router.lifespan_context(app):
+            assert app.state.api_key == "different"
             assert app.state.syncer.cfg.target == str(target)
             await app.state.syncer.run_once()
         assert not (tmp_path / "runtime.json").exists()

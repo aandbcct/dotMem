@@ -29,6 +29,9 @@
 - 提问 Hook 在模型看到问题前自动召回一次，沿用项目排除、私密标记、注入预算和会话去重。需要模型先判断本轮是否查询时，只配置 Hub MCP，不安装提问 Hook。两种方式访问同一 Hub。
 - 支持采集的工具在轮末异步提交；手动扫描沿用各客户端自己的游标。服务不可达时保留扫描进度。使用 `scan --raw-only` 可先留原话，之后通过 `memhub extract` 补提炼。
 - `pending` 或 `running` 只表示已受理。用 `memhub write-status <请求号>` 核实最终结果，确认 `done` 且 `saved` 后再说明保存成功。不能把未决、跳过或更正冲突当成成功。
+- `memhub remember "内容"` 受理即返回。需要等待结果时加 `--wait`。普通 `memory-update` 和 `memory-delete` 沿用原参数及返回格式。需要记录指令来源、查回执或恢复提交时，更正和删除可加 `--receipt`，断线后以相同参数和 `--retry <请求号>` 恢复。
+- 在网页勾选“含历史与归档”时才加载完整版本，取消后重新加载当前列表。原始对话可以删除（归档），不能改写。历史版本仍可查看。
+- Codex 和 Claude Code 按原消息位置记录同一轮的不同发言。涉及工具的工程会话复用原有方法提炼，普通对话不会为此多做一次判断。
 - 只给可信客户端开放 MCP 写工具。普通调用可用 `memory_add(content)`、`memory_update(memory_id, content)`、`memory_delete(memory_id)`，删除即归档。拿到本轮定位号时传 `locator`，更正和归档同时传本人指令 `quote`。传入的依据无法核实时会拒绝操作。
 - 仅本人点名时用 `memhub recall "查询" --purpose explicit`，明确查历史才用 `--purpose history`。普通查询默认按自动用途过滤。更正和归档须使用所见版本，过期时先重查。
 

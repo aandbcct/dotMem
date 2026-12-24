@@ -22,7 +22,6 @@ from memhub.hub.config import hub_settings
 from memhub.hub.files import _verified, submit_file
 from memhub.hub.server import create_hub_app
 from memhub.hub.visibility import fact_id, use
-from memhub.types import Layer
 
 
 def _hash(data):
@@ -100,52 +99,6 @@ def snapshot(root, dest):
     if copied["files"] != manifest["files"] or _files(root) != manifest["files"]:
         raise ValueError("复制期间源目录变化")
     return copied
-
-
-def _upgrade(vector):
-    # 只为双向能核对的一对一链延续身份。上游没有句内定位时整条受限，不伪造逐字证据。
-    nodes = {n.node_id: n for n in vector.get_many({}, limit=None)}
-    patches, claims, versions, review = {}, [], [], {}
-    for mid, node in nodes.items():
-        custom = node.custom or {}
-        patches[mid] = {key: bool(custom.get(key)) for key in ("quiet", "outdated", "archived")}
-        if node.layer == Layer.L0_RAW:
-            patches[mid]["has_claims"] = False
-            continue
-        if node.layer != Layer.L1_FACT:
-            continue
-        head = node
-        seen = set()
-        while head.supersedes:
-            previous = nodes.get(head.supersedes[0])
-            if (len(head.supersedes) != 1 or not previous or previous.superseded_by != [head.node_id]
-                    or previous.layer != node.layer or previous.node_id in seen
-                    or (previous.app_id, previous.user_id, previous.agent_id) !=
-                    (node.app_id, node.user_id, node.agent_id)):
-                review.setdefault(mid, []).append("ambiguous_predecessor")
-                break
-            seen.add(head.node_id)
-            head = previous
-        if len(node.superseded_by) > 1:
-            review.setdefault(mid, []).append("multiple_successors")
-        versions.append((mid, head.node_id))
-        patches[mid]["custom"] = json.dumps(dict(custom, fact_id=head.node_id), ensure_ascii=False)
-        review.setdefault(mid, []).append("no_exact_span")
-        sources = set(custom.get("raw_source_ids", custom.get("source_ids", [])))
-        if custom.get("source_node_id"):
-            sources.add(custom["source_node_id"])
-        for sid in sorted(sources):
-            if sid in nodes and nodes[sid].layer == Layer.L0_RAW:
-                claims.append((mid, sid, 0, len(nodes[sid].content), 0))
-    for _, sid, *_ in claims:
-        patches[sid]["has_claims"] = True
-    ids = list(patches)
-    for i in range(0, len(ids), 500):
-        vector.update_payload_many({mid: patches[mid] for mid in ids[i:i + 500]})
-    with vector._journal as db:
-        db.executemany("INSERT INTO fact_versions VALUES(?,?)", versions)
-        db.executemany("INSERT OR IGNORE INTO source_claims VALUES(?,?,?,?,?)", claims)
-    return review
 
 
 def _finished(job):
@@ -262,7 +215,7 @@ async def rehearse(manifest, dest, *, restore=False, client_factory=_new_client)
         client = client_factory(stage)
         try:
             vector = client.factory.vector
-            review = _upgrade(vector) if kind == "upstream" else {}
+            review = vector.index_upstream() if kind == "upstream" else {}
             before = {n.node_id: _hash(n.content.encode()) for n in vector.get_many({}, limit=None)}
             app = create_hub_app(hub_dir=stage, client=client, digest_min_hours=0, queue_retry_seconds=0)
             async with app.state.running_core(app):

@@ -105,8 +105,8 @@ Python 侧的全量语料读取与缓存重建。
 且 `hub_inline_project_view` 默认 `false`（完整项目视图原子落盘至 `<hub_dir>/project-views/`
 仅注入单行可召回 ref 指针），长度不随库增长。
 
-`/v1/hub/recall` 的对象摘录、记忆和原话共用独立的正文预算。
-`hub_recall_max_chars` 默认 3000，`hub_recall_max_lines` 默认 120。
+`/v1/hub/recall` 默认按各组条数返回，不额外限制正文长度。
+服务端显式设置 `hub_recall_max_chars` 或 `hub_recall_max_lines` 后，对象摘录、记忆和原话才共用相应预算。
 超限时只返回完整条目并标记 `truncated`。调整 `hub_inject_max_*` 只影响提示词注入。
 
 **怎么观测。** `/v1/hub/status` 的 `recall` 按 `warm` / `after_write` / `cold` /

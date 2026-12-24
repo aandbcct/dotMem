@@ -56,7 +56,7 @@ from typing import Any, BinaryIO, Protocol
 import zstandard
 
 from memhub.client import strip_memory_injection
-from memhub.coding.preproc import extract_tool_signals
+from memhub.coding.preproc import PATH_KEYS, extract_files, extract_tool_signals
 from memhub.hub.browse import canonical_workspace, is_excluded_workspace
 from memhub.hub.config import CursorStore, hub_settings
 from memhub.hub.redact import sanitize_messages, sanitize_spans, sanitize_text, strip_image_payloads
@@ -186,11 +186,7 @@ class Turn:
     answer: Message | None = None
 
     def messages(self) -> list[dict]:
-        out = [{"role": "user", "content": public} for msg in self.inputs
-               if (public := sanitize_text(msg.text, redact=True))]
-        if not self.inputs:
-            out.append({"role": "user", "content": self.user})
-        out.extend(self.steps)
+        out = [{"role": "user", "content": self.user}, *self.steps]
         if self.assistant:
             out.append({"role": "assistant", "content": self.assistant})
         return out
@@ -1521,8 +1517,9 @@ def build_turns(messages: list[Message]) -> tuple[list[Turn], Turn | None]:
                     msg.session_id, public, "", msg.at, msg.start, msg.end,
                     workspace=workspace, branch=msg.branch, workspace_path=msg.workspace,
                 )
-            if public and not current.user:
-                current.user = public
+            elif public:
+                # 旧入口把连续追问展示为一条，定位与整轮提炼仍按独立原话处理。
+                current.user += "\n" + public
             current.inputs.append(msg)
         if current is None:
             continue
@@ -1693,9 +1690,9 @@ async def _submit_turn(client: HubWriter, turn: Turn, cursors: CursorStore, sour
                 workspace_id=turn.workspace_path or turn.workspace or workspace)
     if turn.assistant_model:
         body["assistant_models"] = [turn.assistant_model]
-    if turn.signals:
-        # 仅在本机解析执行信号。非结构化补丁不能作为命令摘要发送。
-        steps = sanitize_messages(turn.steps, redact=True) or []
+    steps = sanitize_messages(turn.steps, redact=True) or []
+    if steps or turn.signals:
+        # 只在本机由调用和回执提取执行信号，不发送补丁、输入正文或完整参数。
         for step in steps:
             for call in step.get("tool_calls", []):
                 fn = call["function"]
@@ -1709,11 +1706,24 @@ async def _submit_turn(client: HubWriter, turn: Turn, cursors: CursorStore, sour
                 {k: _public(v) if isinstance(v, str) else v for k, v in signal.items()}
                 for signal in signals
             ]
+        for step in steps:
+            for call in step["tool_calls"]:
+                fn = call["function"]
+                args = fn["arguments"]
+                # 无调用号的孤立记录只标识工具活动，不把无法归属的参数记成文件依据。
+                fn["arguments"] = {
+                    k: _public(v) for k, v in args.items() if k in PATH_KEYS and isinstance(v, str)
+                } if call["id"] and isinstance(args, dict) else {}
     if all(record["at"] is not None for record in records):
         body.update(mode="auto", source=session, messages=records)
+        if steps:
+            # 空列表表示有工具调用但未涉及可定位文件；无工具的普通轮次不带此字段。
+            body["tool_files"] = extract_files(steps)
     else:
         # 旧日志缺少发生时间，不能以文件修改时间冒充。仍用稳定请求号恢复。
-        body["messages"] = [{"role": r["role"], "content": r["content"]} for r in records]
+        body["messages"] = [{"role": "user", "content": turn.user}, *steps]
+        if turn.answer:
+            body["messages"].append({"role": "assistant", "content": turn.assistant})
     signature = _digest([getattr(client, "expected_instance", None), getattr(client, "expected_scope", None), body])
     retry = cursors.pending(source, path, signature, turn.end)
     if retry and hasattr(client, "recover_write"):

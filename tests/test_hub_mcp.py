@@ -456,6 +456,14 @@ class FakeCliCore:
         self.calls.append(("list_memories",))
         return StubCore().rows
 
+    async def update_memory(self, memory_id: str, content: str) -> dict:
+        self.calls.append(("update_memory", memory_id, content))
+        return {"success": True, "memory_id": "m-new"}
+
+    async def delete_memory(self, memory_id: str) -> dict:
+        self.calls.append(("delete_memory", memory_id))
+        return {"success": True, "memory_id": memory_id}
+
     async def write(self, **kwargs):
         self.calls.append((kwargs["mode"], kwargs["target"], kwargs.get("replacement")))
         return {"status": "done", "result": {"outcome": "saved", "changes": [{"memory_id": "m-new"}]}}
@@ -530,8 +538,25 @@ def test_cli_memory_update_and_delete(monkeypatch) -> None:
     )
     assert updated.exit_code == 0, updated.output
     assert json.loads(updated.output)["memory_id"] == "m-new"
-    assert json.loads(updated.output)["result"]["outcome"] == "saved"
     deleted = cli_runner.invoke(cli_main.app, ["memory-delete", "m-current"])
+    assert deleted.exit_code == 0, deleted.output
+    assert json.loads(deleted.output)["success"] is True
+    assert core.calls == [
+        ("update_memory", "m-current", "用户鼓励用浏览器验证前端"),
+        ("delete_memory", "m-current"),
+    ]
+
+
+def test_cli_edits_with_receipt(monkeypatch) -> None:
+    core = FakeCliCore()
+    monkeypatch.setattr(cli_hub, "make_client", lambda _hub: core)
+    updated = cli_runner.invoke(
+        cli_main.app, ["memory-update", "--receipt", "m-current", "用户鼓励用浏览器验证前端"]
+    )
+    assert updated.exit_code == 0, updated.output
+    assert json.loads(updated.output)["memory_id"] == "m-new"
+    assert json.loads(updated.output)["result"]["outcome"] == "saved"
+    deleted = cli_runner.invoke(cli_main.app, ["memory-delete", "--receipt", "m-current"])
     assert deleted.exit_code == 0, deleted.output
     assert json.loads(deleted.output)["success"] is True
     assert json.loads(deleted.output)["result"]["outcome"] == "saved"

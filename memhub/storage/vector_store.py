@@ -265,6 +265,11 @@ class ChromaVectorStore(VectorStore):
         self._journal.execute(
             "CREATE TABLE IF NOT EXISTS tombstones (node_id TEXT PRIMARY KEY)"
         )
+        # 补索引前落下标志，首次启动中断时可在恢复版本日志后重做。
+        if is_shared_store(Path(storage_dir)) and not self._journal.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='fact_versions'"
+        ).fetchone() and self._journal.execute("SELECT 1 FROM meta WHERE key='origin'").fetchone():
+            self._journal.execute("INSERT OR IGNORE INTO meta VALUES ('index_upstream','1')")
         self._journal.executescript("""
             CREATE TABLE IF NOT EXISTS fact_versions (
                 memory_id TEXT PRIMARY KEY, fact_id TEXT NOT NULL
@@ -318,9 +323,59 @@ class ChromaVectorStore(VectorStore):
                 self._validate_schema()
                 self._recover_pending()
                 self.origin = self._ensure_origin()
+                if self._journal.execute("SELECT 1 FROM meta WHERE key='index_upstream'").fetchone():
+                    self.index_upstream()
         except BaseException:
             self.close()
             raise
+
+    def index_upstream(self):
+        # 只为双向能核对的一对一链延续身份。上游没有句内定位时整条受限，不伪造逐字证据。
+        nodes = {n.node_id: n for n in self.get_many({}, limit=None)}
+        patches, claims, versions, review = {}, [], [], {}
+        for mid, node in nodes.items():
+            custom = node.custom or {}
+            patches[mid] = {key: bool(custom.get(key)) for key in ("quiet", "outdated", "archived")}
+            if node.layer == Layer.L0_RAW:
+                patches[mid]["has_claims"] = False
+                continue
+            if node.layer != Layer.L1_FACT:
+                continue
+            head = node
+            seen = set()
+            while head.supersedes:
+                previous = nodes.get(head.supersedes[0])
+                if (len(head.supersedes) != 1 or not previous or previous.superseded_by != [head.node_id]
+                        or previous.layer != node.layer or previous.node_id in seen
+                        or (previous.app_id, previous.user_id, previous.agent_id) !=
+                        (node.app_id, node.user_id, node.agent_id)):
+                    review.setdefault(mid, []).append("ambiguous_predecessor")
+                    break
+                seen.add(head.node_id)
+                head = previous
+            if len(node.superseded_by) > 1:
+                review.setdefault(mid, []).append("multiple_successors")
+            versions.append((mid, head.node_id))
+            patches[mid]["custom"] = json.dumps(dict(custom, fact_id=head.node_id), ensure_ascii=False)
+            review.setdefault(mid, []).append("no_exact_span")
+            sources = set(custom.get("raw_source_ids", custom.get("source_ids", [])))
+            if custom.get("source_node_id"):
+                sources.add(custom["source_node_id"])
+            for sid in sorted(sources):
+                if sid in nodes and nodes[sid].layer == Layer.L0_RAW:
+                    claims.append((mid, sid, 0, len(nodes[sid].content), 0))
+        for _, sid, *_ in claims:
+            patches[sid]["has_claims"] = True
+        ids = list(patches)
+        for i in range(0, len(ids), 500):
+            # 只补查询元数据，不制造业务变更、同步记录或新的 revision。
+            batch = ids[i:i + 500]
+            self.collection.update(ids=batch, metadatas=[patches[mid] for mid in batch])
+        with self._journal as db:
+            db.executemany("INSERT OR IGNORE INTO fact_versions VALUES(?,?)", versions)
+            db.executemany("INSERT OR IGNORE INTO source_claims VALUES(?,?,?,?,?)", claims)
+            db.execute("DELETE FROM meta WHERE key='index_upstream'")
+        return review
 
     @contextmanager
     def _guard(self, *, recover: bool = True) -> Iterator[None]:
@@ -1127,7 +1182,12 @@ class ChromaVectorStore(VectorStore):
                 ids=[n.node_id for n in nodes],
                 embeddings=[n.embedding for n in nodes],
                 documents=[n.content for n in nodes],
-                metadatas=[n.to_metadata() for n in nodes],
+                # 普通 SDK 节点保留上游元数据，仅显式带有使用限制的记忆才补索引。
+                metadatas=[
+                    _indexed_metadata(n) if n.layer != Layer.L0_RAW and
+                    {"quiet", "outdated", "archived"}.intersection(n.custom or {}) else n.to_metadata()
+                    for n in nodes
+                ],
             )
             with self._journal:
                 self._revive([n.node_id for n in nodes])
