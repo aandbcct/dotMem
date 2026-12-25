@@ -143,6 +143,31 @@ async def test_workspace_forwards_file_methods() -> None:
     assert isinstance(await ws.get_context_prompt(), str)
 
 
+async def test_workspace_session_snapshots_and_legacy_calls(tmp_path, monkeypatch) -> None:
+    pytest.importorskip("agentica")
+    ws = MemHubMemory(user_id="u1", client=_make_client()).as_workspace(workspace_dir=str(tmp_path))
+
+    async def experiences(query, limit, session_id):
+        return f"{query}/{limit}/{session_id}"
+
+    monkeypatch.setattr(ws._ws, "get_relevant_experiences", experiences)
+    await ws.freeze_snapshots("甲", experience_limit=2, session_id="s1")
+    await ws.freeze_snapshots("乙", experience_limit=4, session_id="s2")
+    assert ws.get_frozen_experiences("s1") == "甲/2/s1"
+    assert ws.get_frozen_experiences("s2") == "乙/4/s2"
+    assert await ws.get_relevant_experiences("甲", session_id="s1") == ""
+
+    calls = []
+
+    async def old_freeze(query):
+        calls.append(query)
+
+    monkeypatch.setattr(ws._ws, "freeze_snapshots", old_freeze)
+    monkeypatch.setattr(ws._ws, "get_frozen_experiences", lambda: "原快照")
+    await ws.freeze_snapshots("丙")
+    assert calls == ["丙"] and ws.get_frozen_experiences() == "原快照"
+
+
 def test_workspace_forwards_all_native_public_methods() -> None:
     from agentica.workspace import Workspace
 
@@ -167,7 +192,11 @@ def test_workspace_forwards_all_native_public_methods() -> None:
         for parameter_name, native_parameter in native_signature.parameters.items():
             adapter_parameter = adapter_signature.parameters[parameter_name]
             assert adapter_parameter.kind == native_parameter.kind
-            assert adapter_parameter.default == native_parameter.default
+            # 保留原版 MemHub 对外默认条数，Agentica 新版原生默认值为 3。
+            if name == "get_relevant_experiences" and parameter_name == "limit":
+                assert adapter_parameter.default == 5
+            else:
+                assert adapter_parameter.default == native_parameter.default
 
 
 async def test_get_agentica_memory_backend_returns_workspace() -> None:

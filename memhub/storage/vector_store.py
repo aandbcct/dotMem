@@ -11,7 +11,6 @@ import json
 import sqlite3
 import hashlib
 import math
-import fcntl
 import struct
 import time
 import uuid
@@ -23,7 +22,9 @@ from typing import Any, Iterator
 import chromadb
 from chromadb.config import Settings
 
+from memhub.locking import exclusive_file
 from memhub.storage.history_store import HistoryStore
+from memhub.storage import relations
 from memhub.types import _LIST_SEP, Layer, MemoryNode, MemoryStatus
 
 _COLLECTION = "memories"
@@ -31,6 +32,20 @@ _COLLECTION = "memories"
 _BASELINE_CHUNK = 200
 # Version links and retirement only grow; every other field takes the newest value.
 _UNION_FIELDS = ("supersedes", "superseded_by")
+
+
+def is_shared_store(path: Path) -> bool:
+    """只识别档案根或其固定存储目录，其他独立 SDK 路径不受影响。"""
+    return (path / "shared-memory.json").exists() or (
+        path.name.lower() == "store" and (path.parent / "shared-memory.json").exists()
+    )
+
+
+def check_shared_marker(root: Path, instance_id: str) -> None:
+    """持有档案锁后再核对标记，避免把不完整的目录当成新库。"""
+    info = json.loads((root / "shared-memory.json").read_text(encoding="utf-8"))
+    if not instance_id or info != {"format": 1, "instance_id": instance_id}:
+        raise RuntimeError("shared memory format or instance mismatch")
 
 
 def pack_vector(vector: list[float]) -> str:
@@ -131,6 +146,16 @@ class _CountingCollection:
             return out
 
         return write
+
+
+def _indexed_metadata(node):
+    meta = node.to_metadata()
+    custom = node.custom or {}
+    for key in ("quiet", "outdated", "archived"):
+        meta[key] = bool(custom.get(key))
+    if node.layer == Layer.L0_RAW:
+        meta["has_claims"] = bool(custom.get("maintenance") or custom.get("source", {}).get("references"))
+    return meta
 
 
 def _normalize_where(where: dict | None) -> dict | None:
@@ -247,6 +272,29 @@ class ChromaVectorStore(VectorStore):
         self._journal.execute(
             "CREATE TABLE IF NOT EXISTS tombstones (node_id TEXT PRIMARY KEY)"
         )
+        # 补索引前落下标志，首次启动中断时可在恢复版本日志后重做。
+        if is_shared_store(Path(storage_dir)) and not self._journal.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='fact_versions'"
+        ).fetchone() and self._journal.execute("SELECT 1 FROM meta WHERE key='origin'").fetchone():
+            self._journal.execute("INSERT OR IGNORE INTO meta VALUES ('index_upstream','1')")
+        self._journal.executescript("""
+            CREATE TABLE IF NOT EXISTS fact_versions (
+                memory_id TEXT PRIMARY KEY, fact_id TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS versions_by_fact ON fact_versions(fact_id);
+            CREATE TABLE IF NOT EXISTS source_claims (
+                memory_id TEXT NOT NULL, source_id TEXT NOT NULL,
+                start INTEGER NOT NULL, stop INTEGER NOT NULL, supports INTEGER NOT NULL,
+                PRIMARY KEY(memory_id, source_id, start, stop)
+            );
+            CREATE INDEX IF NOT EXISTS claims_by_source ON source_claims(source_id);
+            CREATE TABLE IF NOT EXISTS file_versions (
+                version TEXT PRIMARY KEY, file_id TEXT NOT NULL, metadata TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS by_file ON file_versions(file_id);
+            CREATE TABLE IF NOT EXISTS topics (id TEXT PRIMARY KEY, settings TEXT NOT NULL);
+        """)
+        self._journal.executescript(relations.SCHEMA)
         indexed = self._journal.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='requests'"
         ).fetchone()
@@ -282,9 +330,59 @@ class ChromaVectorStore(VectorStore):
                 self._validate_schema()
                 self._recover_pending()
                 self.origin = self._ensure_origin()
+                if self._journal.execute("SELECT 1 FROM meta WHERE key='index_upstream'").fetchone():
+                    self.index_upstream()
         except BaseException:
             self.close()
             raise
+
+    def index_upstream(self):
+        # 只为双向能核对的一对一链延续身份。上游没有句内定位时整条受限，不伪造逐字证据。
+        nodes = {n.node_id: n for n in self.get_many({}, limit=None)}
+        patches, claims, versions, review = {}, [], [], {}
+        for mid, node in nodes.items():
+            custom = node.custom or {}
+            patches[mid] = {key: bool(custom.get(key)) for key in ("quiet", "outdated", "archived")}
+            if node.layer == Layer.L0_RAW:
+                patches[mid]["has_claims"] = False
+                continue
+            if node.layer != Layer.L1_FACT:
+                continue
+            head = node
+            seen = set()
+            while head.supersedes:
+                previous = nodes.get(head.supersedes[0])
+                if (len(head.supersedes) != 1 or not previous or previous.superseded_by != [head.node_id]
+                        or previous.layer != node.layer or previous.node_id in seen
+                        or (previous.app_id, previous.user_id, previous.agent_id) !=
+                        (node.app_id, node.user_id, node.agent_id)):
+                    review.setdefault(mid, []).append("ambiguous_predecessor")
+                    break
+                seen.add(head.node_id)
+                head = previous
+            if len(node.superseded_by) > 1:
+                review.setdefault(mid, []).append("multiple_successors")
+            versions.append((mid, head.node_id))
+            patches[mid]["custom"] = json.dumps(dict(custom, fact_id=head.node_id), ensure_ascii=False)
+            review.setdefault(mid, []).append("no_exact_span")
+            sources = set(custom.get("raw_source_ids", custom.get("source_ids", [])))
+            if custom.get("source_node_id"):
+                sources.add(custom["source_node_id"])
+            for sid in sorted(sources):
+                if sid in nodes and nodes[sid].layer == Layer.L0_RAW:
+                    claims.append((mid, sid, 0, len(nodes[sid].content), 0))
+        for _, sid, *_ in claims:
+            patches[sid]["has_claims"] = True
+        ids = list(patches)
+        for i in range(0, len(ids), 500):
+            # 只补查询元数据，不制造业务变更、同步记录或新的 revision。
+            batch = ids[i:i + 500]
+            self.collection.update(ids=batch, metadatas=[patches[mid] for mid in batch])
+        with self._journal as db:
+            db.executemany("INSERT OR IGNORE INTO fact_versions VALUES(?,?)", versions)
+            db.executemany("INSERT OR IGNORE INTO source_claims VALUES(?,?,?,?,?)", claims)
+            db.execute("DELETE FROM meta WHERE key='index_upstream'")
+        return review
 
     @contextmanager
     def _guard(self, *, recover: bool = True) -> Iterator[None]:
@@ -293,8 +391,7 @@ class ChromaVectorStore(VectorStore):
             if getattr(self._local, "inside", False):
                 yield
                 return
-            with self._lock_path.open("a") as handle:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            with exclusive_file(self._lock_path):
                 self._local.inside = True
                 try:
                     if recover:
@@ -302,7 +399,6 @@ class ChromaVectorStore(VectorStore):
                     yield
                 finally:
                     self._local.inside = False
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     @staticmethod
     def _check_metadata_schema(meta: dict) -> None:
@@ -453,6 +549,13 @@ class ChromaVectorStore(VectorStore):
         with self._guard():
             base = self.applied_heads()
             rows = self._all_rows()
+            # 原话的可见区间不能随日志压缩丢失。仅附定位，不复制文件或解析页。
+            by_id = {row["id"]: row for row in rows}
+            for mid, sid, start, stop, supports in self._journal.execute(
+                "SELECT memory_id,source_id,start,stop,supports FROM source_claims"
+            ):
+                if mid in by_id:
+                    by_id[mid].setdefault("claims", []).append([sid, start, stop, supports])
             tombstones = sorted(
                 r[0] for r in self._journal.execute("SELECT node_id FROM tombstones")
             )
@@ -540,6 +643,10 @@ class ChromaVectorStore(VectorStore):
                             "DELETE FROM log WHERE origin=? AND seq<=? AND applied=0",
                             (name, seq),
                         )
+                self._index_claims(rows, (
+                    {"memory_id": row["id"], "source_id": sid, "span": (start, stop), "supports": supports}
+                    for row in rows for sid, start, stop, supports in row.get("claims", [])
+                ))
                 self._record_projection(
                     rows, state["edges"], present, int(state["epoch"])
                 )
@@ -851,6 +958,8 @@ class ChromaVectorStore(VectorStore):
         """Apply one received entry; the stored reference, or None while it must wait."""
         if kind == "nodes":
             self._merge_nodes(data)
+            with self._journal:
+                self._index_claims(data, ())
             scopes.update(
                 (r["meta"]["app_id"], r["meta"]["user_id"], r["meta"]["agent_id"])
                 for r in data
@@ -898,6 +1007,8 @@ class ChromaVectorStore(VectorStore):
                     "INSERT OR IGNORE INTO requests (request_key, plan_id) VALUES (?, ?)",
                     (payload["request_key"], plan_id),
                 )
+            self._index_claims(payload["nodes"], payload.get("shared", {}).get("evidence", []))
+            relations.finish(self._journal, plan_id, payload.get("shared", {}))
             if payload.get("edges") or any(
                 n["meta"]["layer"] == Layer.L3_DERIVED.value for n in payload["nodes"]
             ):
@@ -949,6 +1060,22 @@ class ChromaVectorStore(VectorStore):
         if ids:
             self.collection.update(ids=ids, metadatas=metas)
 
+    def _index_claims(self, rows, evidence):
+        """本地提交、收到的变更与快照共用版本反查和原话可见区间。"""
+        for row in rows:
+            fact_id = json.loads(row["meta"].get("custom") or "{}").get("fact_id")
+            if fact_id:
+                self._journal.execute(
+                    "INSERT OR IGNORE INTO fact_versions(memory_id,fact_id) VALUES (?,?)",
+                    (row["id"], fact_id),
+                )
+        self._journal.executemany(
+            "INSERT INTO source_claims(memory_id, source_id, start, stop, supports) VALUES (?,?,?,?,?) "
+            "ON CONFLICT DO UPDATE SET supports=max(supports, excluded.supports)",
+            [(item["memory_id"], item["source_id"], *item["span"], item.get("supports", True))
+             for item in evidence],
+        )
+
     def _finish_plan(
         self, plan_id: str, scope_key: str, epoch: int, payload: dict
     ) -> None:
@@ -973,6 +1100,9 @@ class ChromaVectorStore(VectorStore):
             for i, event in enumerate(payload.get("audit", [])):
                 self._history.append(**event, event_key=f"{plan_id}:{i}")
         with self._journal:
+            # 节点与历史都已落盘，同一事务公布版本、证据和完成状态。
+            self._index_claims(rows, payload.get("shared", {}).get("evidence", []))
+            relations.finish(self._journal, plan_id, payload.get("shared", {}))
             if payload.get("edges") or any(
                 n["meta"]["layer"] == Layer.L3_DERIVED.value for n in rows
             ):
@@ -1059,7 +1189,12 @@ class ChromaVectorStore(VectorStore):
                 ids=[n.node_id for n in nodes],
                 embeddings=[n.embedding for n in nodes],
                 documents=[n.content for n in nodes],
-                metadatas=[n.to_metadata() for n in nodes],
+                # 普通 SDK 节点保留上游元数据，仅显式带有使用限制的记忆才补索引。
+                metadatas=[
+                    _indexed_metadata(n) if n.layer != Layer.L0_RAW and
+                    {"quiet", "outdated", "archived"}.intersection(n.custom or {}) else n.to_metadata()
+                    for n in nodes
+                ],
             )
             with self._journal:
                 self._revive([n.node_id for n in nodes])
@@ -1267,6 +1402,111 @@ class ChromaVectorStore(VectorStore):
             if close is not None:
                 close()
 
+    def version_sets(self, fact_ids):
+        result = {fid: [] for fid in fact_ids}
+        with self._guard():
+            for fid, mid in self._journal.execute(
+                "SELECT fact_id,memory_id FROM fact_versions "
+                "WHERE fact_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
+                (json.dumps(list(result)),),
+            ):
+                result[fid].append(mid)
+        return result
+
+    def claim_sets(self, source_ids, *, support_only=False):
+        result = {sid: [] for sid in source_ids}
+        with self._guard():
+            for sid, mid, start, stop in self._journal.execute(
+                "SELECT source_id,memory_id,start,stop FROM source_claims "
+                "WHERE source_id IN (SELECT value FROM json_each(?)) AND supports>=? ORDER BY rowid",
+                (json.dumps(list(result)), int(support_only)),
+            ):
+                result[sid].append(dict(memory_id=mid, span=[start, stop]))
+        return result
+
+    def relations(self, *, versions=(), entities=(), limit=None, history=False):
+        with self._guard():
+            return relations.read(self._journal, versions, entities, limit, history)
+
+    def entity_names(self, ids):
+        with self._guard():
+            return relations.names(self._journal, ids)
+
+    def unlinked_mentions(self, versions, names):
+        """批查从未挂边的同名原始候选，已撤销的关联也不得借此重新出现。"""
+        with self._guard():
+            return self._journal.execute(
+                "SELECT basis,name FROM entity_terms t WHERE basis IN (SELECT value FROM json_each(?)) "
+                "AND name IN (SELECT value FROM json_each(?)) "
+                "AND NOT EXISTS (SELECT 1 FROM relations r WHERE r.basis=t.basis)",
+                (json.dumps(versions), json.dumps(names)),
+            ).fetchall()
+
+    def carry_relations(self, previous, new, changes):
+        """更正只沿用正文仍明确点名的端点，不把原断言关系当新证据。"""
+        edges = self.relations(versions=[previous.node_id])
+        names = self.entity_names({e[k] for e in edges for k in ("from", "to")
+                                   if e[k + "_type"] == "entity"})
+        mentioned = {eid for eid, labels in names.items()
+                     if any(label["name"] in new.content for label in labels)}
+        # 更正后仍是端点材料，不能按单纯的身份介绍折叠；不沿用旧方向或断言。
+        if mentioned and ((previous.custom or {}).get("relation_material") or
+                          any(e["from_type"] == "entity" for e in edges)):
+            new.custom["relation_material"] = True
+        for item in edges:
+            if item["basis"] != previous.node_id or item["to"] not in mentioned:
+                continue
+            if item["from_type"] == "version":
+                item["from"] = new.node_id
+            elif changes["mode"] != "resume" or item["from"] not in mentioned:
+                continue
+            item["basis"] = new.node_id
+            changes.setdefault("attach", []).append(item)
+        for name, kind, role, eid, scope in self._journal.execute(
+            "SELECT name,kind,role,identity_id,scope FROM entity_terms WHERE basis=?",
+            (previous.node_id,),
+        ):
+            if name in new.content and (not eid or eid in mentioned):
+                changes.setdefault("terms", []).append((new.node_id, name, kind, role, eid, scope))
+
+    def fact_versions(self, fact_id: str) -> list[str]:
+        with self._guard():
+            return [row[0] for row in self._journal.execute(
+                "SELECT memory_id FROM fact_versions WHERE fact_id=? ORDER BY rowid", (fact_id,)
+            )]
+
+    def file_evidence(self, memory_ids: list[str]) -> dict[str, list[dict]]:
+        # 文件页与消息共用证据表和提交计划，-1 表示整件，0 表示纯文本。
+        result = {mid: [] for mid in memory_ids}
+        with self._guard():
+            for mid, sid, start, stop in self._journal.execute(
+                "SELECT memory_id,source_id,start,stop FROM source_claims "
+                "WHERE supports=1 AND source_id GLOB 'file:*' AND memory_id IN "
+                "(SELECT value FROM json_each(?)) ORDER BY rowid", (json.dumps(memory_ids),)
+            ):
+                _, version, page = sid.split(":")
+                ref = {"file_version": version}
+                if int(page) > 0:
+                    ref["page"] = int(page)
+                if start >= 0:
+                    ref["span"] = [start, stop]
+                result[mid].append(ref)
+        return result
+
+    def evidence_for(self, memory_ids: list[str]) -> dict[str, list[dict]]:
+        result = {mid: [] for mid in memory_ids}
+        with self._guard():
+            for mid, sid, start, stop in self._journal.execute(
+                "SELECT memory_id,source_id,start,stop FROM source_claims "
+                "WHERE supports=1 AND source_id NOT GLOB 'file:*' AND memory_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
+                (json.dumps(memory_ids),),
+            ):
+                result[mid].append({"source_id": sid, "span": [start, stop]})
+        return result
+
+    def source_claims(self, source_id: str) -> list[dict]:
+        return self.claim_sets([source_id])[source_id]
+
     def completed_request(self, request_key: str) -> dict | None:
         """The committed result of ``request_key``, or None while it has not committed."""
         with self._guard():
@@ -1278,6 +1518,8 @@ class ChromaVectorStore(VectorStore):
         if row is None:
             return None
         plan = json.loads(row[0])
+        if "shared" in plan:
+            return plan["shared"]
         return {
             "extra_node_ids": [n["id"] for n in plan["nodes"]],
             "commit_passed": bool(plan["nodes"] or plan["patches"]),
@@ -1333,6 +1575,7 @@ class ChromaVectorStore(VectorStore):
         processed_evidence: list[str] | None = None,
         decisions: list[dict] | None = None,
         edges: list[tuple[str, str]] | None = None,
+        shared: dict | None = None,
     ) -> bool:
         """Recoverable append/link with revision and scope CAS, never erase documents.
 
@@ -1344,6 +1587,9 @@ class ChromaVectorStore(VectorStore):
         with self._guard():
             scope_key = json.dumps(scope)
             epoch = self.scope_epoch(scope)
+            # 同一来源换号时，原判定优先于版本检查。
+            if shared and request_key and self.completed_request(request_key) is not None:
+                return False
             plan_key = json.dumps(
                 [
                     scope,
@@ -1351,6 +1597,7 @@ class ChromaVectorStore(VectorStore):
                     sorted(archives),
                     sorted(expected.items()),
                     sorted(processed_evidence or []),
+                    *([request_key, shared] if shared else []),
                 ]
             )
             plan_id = hashlib.sha256(plan_key.encode()).hexdigest()
@@ -1375,16 +1622,27 @@ class ChromaVectorStore(VectorStore):
             if expected_epoch is not None and epoch != expected_epoch:
                 return False
             current = self.get_by_ids(list(expected))
+            changes = shared or {}
+            restoring = changes.get("mode") == "resume" and nodes
+            if restoring:
+                previous = current.get(changes["target"])
+                if not previous or not previous.custom.get("archived") or previous.superseded_by:
+                    return False
+                versions = self.fact_versions(previous.custom.get("fact_id", previous.node_id))
+                if any(n.is_latest for n in self.get_by_ids(versions).values()):
+                    return False
             if any(
                 nid not in current
                 or (current[nid].app_id, current[nid].user_id, current[nid].agent_id)
                 != scope
                 or current[nid].revision != rev
-                or not current[nid].is_latest
+                or (not current[nid].is_latest and not (restoring and nid == changes["target"]))
                 or current[nid].status != MemoryStatus.ACTIVE
                 for nid, rev in expected.items()
             ):
                 return False
+            if changes.get("candidates"):
+                relations.resolve(self, self._journal, scope_key, nodes, changes)
             new_ids = {n.node_id for n in nodes}
             if len(new_ids) != len(nodes) or new_ids.intersection(current):
                 raise ValueError(
@@ -1464,10 +1722,23 @@ class ChromaVectorStore(VectorStore):
                 old = current[nid]
                 patch = patch_of(nid)
                 patch.update(
-                    is_latest=False,
+                    is_latest=False, archived=True,
                     custom=json.dumps({**(old.custom or {}), "archived": True}),
                 )
                 consumed.add(nid)
+            if "tags" in changes:
+                patch_of(changes["target"])["tags"] = _LIST_SEP.join(changes["tags"])
+            if changes.get("usage"):
+                nid = changes["target"]
+                patch = patch_of(nid)
+                patch.update(changes["usage"])
+                patch["custom"] = json.dumps({**(current[nid].custom or {}), **changes["usage"]})
+                if any(changes["usage"].values()):
+                    consumed.add(nid)
+            # 索引整条原话的旧向量不再参与普通检索，剩余片段由读侧裁出。
+            sources = {item["source_id"] for item in changes.get("evidence", [])}
+            for sid, raw in self.get_by_ids(list(sources)).items():
+                patches.setdefault(sid, raw.to_metadata())["has_claims"] = True
             # A derived claim supported by a retired fact must stop being current.
             # Remaining evidence becomes fresh for the next explicit digest.
             if consumed:
@@ -1513,7 +1784,7 @@ class ChromaVectorStore(VectorStore):
                         "processed evidence must be a validated current fact"
                     )
                 patches.setdefault(fid, fact.to_metadata())["s2_evidence_count"] = 1
-            if not nodes and not archives and not processed_evidence:
+            if not nodes and not archives and not processed_evidence and not shared:
                 if request_key:
                     # Nothing changes, but the request has completed: record it so a
                     # retry replays it and deferred reviews know it has finished.
@@ -1572,13 +1843,14 @@ class ChromaVectorStore(VectorStore):
                 "decisions": decisions or [],
                 "request_key": request_key,
                 "semantic": semantic,
+                **({"shared": shared} if shared else {}),
                 "audit": audit,
                 "nodes": [
                     {
                         "id": n.node_id,
                         "content": n.content,
                         "embedding": n.embedding,
-                        "meta": n.to_metadata(),
+                        "meta": _indexed_metadata(n) if shared or (n.custom or {}).get("source") else n.to_metadata(),
                     }
                     for n in nodes
                 ],

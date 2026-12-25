@@ -56,10 +56,10 @@ from typing import Any, BinaryIO, Protocol
 import zstandard
 
 from memhub.client import strip_memory_injection
-from memhub.coding.preproc import extract_tool_signals
+from memhub.coding.preproc import PATH_KEYS, extract_files, extract_tool_signals
 from memhub.hub.browse import canonical_workspace, is_excluded_workspace
 from memhub.hub.config import CursorStore, hub_settings
-from memhub.hub.redact import sanitize_messages, sanitize_text, strip_image_payloads
+from memhub.hub.redact import sanitize_messages, sanitize_spans, sanitize_text, strip_image_payloads
 
 logger = logging.getLogger(__name__)
 _SIGNAL_EXIT_RE = re.compile(r"(?m)^(?:Exit code|exit_code):\s*(-?\d+)\s*$")
@@ -143,6 +143,7 @@ class HubWriter(Protocol):
         branch: str | None = None,
         tool_signals: list[dict] | None = None,
         assistant_models: list[str] | None = None,
+        **operation: Any,
     ) -> dict[str, Any]: ...
 
 
@@ -161,6 +162,9 @@ class Message:
     branch: str | None = None
     signals: tuple[dict, ...] = ()
     assistant_model: str | None = None
+    message_id: str = ""
+    turn_id: str = ""
+    final: bool = False
 
 
 @dataclass
@@ -178,8 +182,11 @@ class Turn:
     assistant_model: str | None = None
     workspace_path: str | None = None
 
+    inputs: list[Message] = field(default_factory=list)
+    answer: Message | None = None
+
     def messages(self) -> list[dict]:
-        out: list[dict] = [{"role": "user", "content": self.user}, *self.steps]
+        out = [{"role": "user", "content": self.user}, *self.steps]
         if self.assistant:
             out.append({"role": "assistant", "content": self.assistant})
         return out
@@ -265,7 +272,7 @@ def _error_preview(raw: Any) -> str:
             if isinstance(loaded, dict):
                 return _error_preview(loaded)
         text = raw
-    cleaned = _clean_text(text)
+    cleaned = sanitize_text(_clean_text(text), redact=True)
     if not cleaned:
         return ""
     lines = [
@@ -379,8 +386,11 @@ def _parse_claude(record: dict, state: dict) -> tuple[str, str, str, int | None]
     at = _iso_seconds(record.get("timestamp"))
     message = record.get("message") or {}
     content = message.get("content")
+    state["message_id"] = record.get("uuid") or message.get("id")
+    state["turn_id"] = record.get("turnId") or record.get("turn_id")
     if record["type"] == "assistant":
         state["answer_model"] = message.get("model")
+        state["final"] = message.get("stop_reason") == "end_turn"
     for block in content if isinstance(content, list) else []:
         if not isinstance(block, dict):
             continue
@@ -411,6 +421,8 @@ def _parse_claude(record: dict, state: dict) -> tuple[str, str, str, int | None]
     if record.get("gitBranch"):
         state["branch"] = record["gitBranch"]
     text = _blocks_text(content)
+    if state.get("claude_code") and (state["steps"] or message.get("stop_reason") == "tool_use"):
+        text = ""
     return (
         record["type"],
         _strip_tags(text, _CLAUDE_MARKUP),
@@ -492,6 +504,8 @@ def _parse_codex(record: dict, state: dict) -> tuple[str, str, str, int | None] 
     if record.get("type") == "turn_context":
         state["workspace"] = payload.get("cwd") or state["workspace"]
         state["request_model"] = payload.get("model")
+        if payload.get("turn_id"):
+            state["turn_id"] = payload["turn_id"]
         return None
     if record.get("type") == "response_item":
         kind = payload.get("type")
@@ -535,8 +549,21 @@ def _parse_codex(record: dict, state: dict) -> tuple[str, str, str, int | None] 
         return None
     at = _iso_seconds(record.get("timestamp"))
     kind = payload.get("type")
-    if kind in ("task_started", "task_complete"):
+    if kind == "task_started":
         state.pop("request_model", None)
+        state["turn_id"] = payload.get("turn_id")
+    if kind in ("task_complete", "turn_aborted"):
+        state.pop("request_model", None)
+        state["turn_id"] = payload.get("turn_id") or state.get("turn_id")
+        return "turn/end", "", state["session_id"], at
+    if payload.get("turn_id"):
+        state["turn_id"] = payload["turn_id"]
+    item = payload.get("item") or payload
+    state["message_id"] = item.get("id") or item.get("message_id")
+    phase = item.get("phase") or payload.get("phase")
+    if phase == "commentary":
+        return None
+    state["final"] = phase == "final_answer"
     state["answer_model"] = state.get("request_model")
     if kind == "item_completed":
         item = payload.get("item") or {}
@@ -611,11 +638,14 @@ def _workspace_of_slug(slug: str) -> str | None:
             if not head:
                 continue
             if rest == head:
-                found.append(entry.path)
+                found.append(str(Path(entry.path)))
             elif rest.startswith(f"{head}-"):
                 walk(entry.path, rest[len(head) + 1:])
 
-    walk("/", slug)
+    if os.name == "nt" and len(slug) >= 3 and slug[1] == "-":
+        walk(f"{slug[0]}:/", slug[2:])
+    else:
+        walk("/", slug)
     # ``a-b`` is both ``/a-b`` and ``/a/b``; two real directories leave it undecided.
     return found[0] if len({os.path.realpath(p) for p in found}) == 1 else None
 
@@ -624,7 +654,7 @@ def _workspace_in_args(args: dict, slug: str) -> str | None:
     """A directory named by a tool's path argument that ``slug`` encodes — how a
     project that has since moved or been deleted is still placed."""
     for value in args.values():
-        if isinstance(value, str) and value.startswith("/") and "\n" not in value:
+        if isinstance(value, str) and (value.startswith("/") or Path(value).is_absolute()) and "\n" not in value:
             named = Path(value)
             for candidate in (named, *named.parents):
                 if _slug(str(candidate)) == slug:
@@ -688,19 +718,30 @@ def _read_stream(
         state["steps"] = []
         state["signals"] = []
         state["answer_model"] = None
+        state["message_id"] = None
+        state["final"] = False
         parsed = parse(record, state) if record is not None else None
         if parsed is None:
             continue
         role, text, session_id, at = parsed
-        text = _clean_text(text, keep_private=role == "user")
+        if parse is _parse_codex or state.get("claude_code"):
+            # 整轮私密仍需要一条边界，但不能在内存对象中留下原文。
+            private = role == "user" and "<private" in text.lower()
+            text = sanitize_spans(text, [], redact=False)[0]
+            if not text.strip():
+                text = "<private></private>" if private else ""
+        else:
+            text = _clean_text(text, keep_private=role == "user")
         steps = tuple(state["steps"])
         signals = tuple(state["signals"])
         model = state["answer_model"]
-        if text or steps or signals or role == "turn/start":
+        if text or steps or signals or role in ("turn/start", "turn/end"):
             messages.append(Message(
                 role, text, session_id, at, line_start, position,
                 steps, state["workspace"], state["branch"], signals,
                 model.strip() or None if role == "assistant" and isinstance(model, str) else None,
+                str(state.get("message_id") or ""), str(state.get("turn_id") or ""),
+                state["final"],
             ))
     return messages, position
 
@@ -1322,7 +1363,7 @@ SOURCE_SPECS: dict[str, SourceSpec] = {
         "claude-code",
         ".claude/projects",
         _jsonl_files("*.jsonl"),
-        lambda p, s: _read_jsonl(p, s, _parse_claude),
+        lambda p, s: _read_jsonl(p, s, _parse_claude, claude_code=True),
     ),
     "cline": SourceSpec(
         "cline",
@@ -1451,40 +1492,56 @@ def build_turns(messages: list[Message]) -> tuple[list[Turn], Turn | None]:
     # the same few directories; keep this call's answers instead of repeating it.
     resolved: dict[str | None, str | None] = {}
     for msg in messages:
+        if current:
+            turn_id = current.inputs[0].turn_id
+            if msg.role == "turn/end":
+                if msg.session_id == current.session_id and (not msg.turn_id or not turn_id or msg.turn_id == turn_id):
+                    current.end = msg.end
+                    turns.append(current)
+                    current = None
+                continue
+            if (current.session_id != msg.session_id
+                    or (turn_id and msg.turn_id and turn_id != msg.turn_id)
+                    or (msg.role == "user" and msg.text and (
+                        (current.assistant and (not turn_id or turn_id != msg.turn_id))
+                        or bool(current.user) != bool(sanitize_text(msg.text))))):
+                turns.append(current)
+                current = None
         if msg.workspace not in resolved:
             resolved[msg.workspace] = canonical_workspace(msg.workspace) or None
         workspace = resolved[msg.workspace]
         if msg.role == "user" and msg.text:
-            # Even a completely private request starts a turn. Its public text
-            # is empty, but the boundary must keep its answer off the prior turn.
             public = sanitize_text(msg.text)
-            if current and (
-                current.assistant or current.steps or current.session_id != msg.session_id
-            ):
-                turns.append(current)
-                current = None
             if current is None:
                 current = Turn(
                     msg.session_id, public, "", msg.at, msg.start, msg.end,
                     workspace=workspace, branch=msg.branch, workspace_path=msg.workspace,
                 )
-            else:
-                if public:
-                    current.user = f"{current.user}\n{public}" if current.user else public
-                current.end = msg.end
-                current.workspace = workspace or current.workspace
-                current.workspace_path = current.workspace_path or msg.workspace
-        elif current is not None and current.session_id == msg.session_id:
-            current.steps.extend(msg.steps)
-            current.signals.extend(msg.signals)
-            if msg.role == "assistant" and msg.text:
-                current.assistant = msg.text
-                current.assistant_model = msg.assistant_model
-            current.end = msg.end
-            current.workspace = workspace or current.workspace
-            current.workspace_path = current.workspace_path or msg.workspace
-            current.branch = msg.branch or current.branch
-    return [t for t in turns if t.assistant], current
+            elif public:
+                # 旧入口把连续追问展示为一条，定位与整轮提炼仍按独立原话处理。
+                current.user += "\n" + public
+            current.inputs.append(msg)
+        if current is None:
+            continue
+        current.steps.extend(msg.steps)
+        current.signals.extend(msg.signals)
+        if msg.steps:
+            # 某些日志将旁白和调用分两行写。工具开始后，前一句不再是最终回复。
+            current.assistant = ""
+            current.answer = None
+            current.assistant_model = None
+        if msg.role == "assistant" and msg.text:
+            current.assistant = msg.text
+            current.assistant_model = msg.assistant_model
+            current.answer = msg
+        current.end = msg.end
+        current.workspace = workspace or current.workspace
+        current.workspace_path = current.workspace_path or msg.workspace
+        current.branch = msg.branch or current.branch
+        if msg.final and msg.text:
+            turns.append(current)
+            current = None
+    return turns, current
 
 
 def _batches(
@@ -1509,6 +1566,178 @@ def _batches(
         yield skipped, batch
 
 
+TRANSCRIPT_HOSTS = ("codex", "claude-code")
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _origin(msg: Message, generation: str) -> dict:
+    return {"message": msg.message_id or f"{generation}:{msg.start}", "role": msg.role, "at": msg.at}
+
+
+def _public(text: str) -> str:
+    return sanitize_spans(text, [])[0]
+
+
+def in_wiki_directory(path: Path) -> bool:
+    directory = os.getenv("MEMHUB_WIKI_DIR")
+    return bool(directory and path.resolve().is_relative_to(Path(directory).resolve()))
+
+
+async def register_prompt(source: str, payload: dict, hub_dir: str | Path | None) -> str | None:
+    """宿主在工具执行前登记本轮位置。记录可能在钩子返回后才追加。"""
+    path = locate_transcript(source, payload)
+    session = payload.get("session_id") or payload.get("sessionId")
+    prompt = sanitize_spans(payload.get("prompt", ""), [], redact=False)[0]
+    if not session or not prompt.strip() or not path or not path.is_file() or in_wiki_directory(path):
+        return None
+    path = path.resolve()
+    with CursorStore(hub_dir) as cursors:
+        async with cursors.lock(source, str(path)):
+            generation, uncertain, pending = cursors.transcript(source, path)
+            cursor = cursors.get(source, str(path))
+            messages, end = SOURCE_SPECS[source].read(path, cursor.position if cursor else 0)
+            _, current = build_turns(messages)
+            position = end
+            if current and not current.assistant:
+                msg = current.inputs[-1]
+                if msg.session_id == session and msg.text == prompt:
+                    if not msg.message_id and msg.start < uncertain:
+                        return None
+                    position = msg.start
+            if cursor is None and pending is None:
+                # 首次启用只从本轮开始，不自动补送此前的本地记录。
+                first = current.start if current and position < end else position
+                cursors.advance(source, str(path), first, 0)
+            return cursors.register(source, session, path, generation, position, _digest(prompt),
+                                    payload.get("cwd") or "")
+
+
+async def resolve_prompt(hub_dir: str | Path | None, locator: str, mode: str, quote: str,
+                         target: str, replacement: str) -> dict | None:
+    """只接受当前宿主登记过的定位号、本人原句和该会话已见的完整版本。"""
+    with CursorStore(hub_dir) as cursors:
+        row = cursors.prompt(locator)
+        if not row or not quote.strip():
+            return None
+        source, session, name, generation, position, digest, workspace = row
+        path = Path(name)
+        async with cursors.lock(source, name):
+            if not path.is_file() or path.resolve() != path or in_wiki_directory(path):
+                return None
+            if generation != cursors.transcript(source, path)[0] or not cursors.prompt(locator):
+                return None
+            messages, _ = SOURCE_SPECS[source].read(path, position)
+            if not messages or messages[0].role != "user":
+                return None
+            msg = messages[0]
+            if msg.session_id != session or msg.at is None:
+                return None
+            if any((m.role == "user" and m.text) or m.role == "turn/end" or m.final for m in messages[1:]):
+                return None
+            rules = hub_settings(hub_dir).memhub_excluded_projects
+            if any(is_excluded_workspace(ws, rules) for ws in (workspace, msg.workspace) if ws):
+                return None
+            if _digest(msg.text) != digest:
+                return None
+            content = sanitize_text(msg.text, redact=hub_settings(hub_dir).redact_secrets)
+            if content.find(quote) < 0 or content.find(quote) != content.rfind(quote):
+                return None
+            start = content.index(quote)
+            body = {
+                "mode": mode, "content": content, "span": [start, start + len(quote)],
+                "source": {"client": f"{source}:{cursors.installation}", "session": session,
+                           **_origin(msg, generation)},
+                "session_id": f"{source}:{session}", "memory_at": msg.at,
+                "workspace_id": msg.workspace or workspace or None,
+            }
+            if mode != "remember":
+                usage = cursors.seen(source, session).get(target)
+                if not usage:
+                    return None
+                body["target"] = target
+                if mode == "correct":
+                    if not replacement.strip():
+                        return None
+                    body["replacement"] = replacement
+                if mode != "correct" or usage == "outdated":
+                    body["expected_use"] = usage
+            body["request_id"] = f"memhub:{_digest(body)}"
+            return body
+
+
+async def _submit_turn(client: HubWriter, turn: Turn, cursors: CursorStore, source: str,
+                       generation: str, path: str, workspace: str | None, raw_only: bool) -> int:
+    records = []
+    for msg in [*turn.inputs, *([turn.answer] if turn.answer else [])]:
+        text = sanitize_text(msg.text, redact=cursors.redact_secrets)
+        if not text:
+            continue
+        item = {**_origin(msg, generation), "content": text}
+        if msg.role == "assistant":
+            # 只关联该会话已见且最终答复明确标出的完整版本。
+            seen = cursors.seen(source, turn.session_id)
+            # 引用标号不能证明哪段正文是转述，因此保守地限制整条回复。
+            refs = [{"memory_id": mid} for mid in dict.fromkeys(
+                re.findall(r"\[memory:([^\]\s]+)\]", text)) if mid in seen]
+            if refs:
+                item["references"] = refs
+        records.append(item)
+    session = {"client": f"{source}:{cursors.installation}", "session": turn.session_id}
+    request_id = "memhub:" + _digest([session, [record["message"] for record in records]])
+    body = dict(session_id=f"{source}:{turn.session_id}", request_id=request_id,
+                memory_at=turn.at, raw_only=raw_only, branch=turn.branch,
+                workspace_id=turn.workspace_path or turn.workspace or workspace)
+    if turn.assistant_model:
+        body["assistant_models"] = [turn.assistant_model]
+    steps = sanitize_messages(turn.steps, redact=True) or []
+    if steps or turn.signals:
+        # 只在本机由调用和回执提取执行信号，不发送补丁、输入正文或完整参数。
+        for step in steps:
+            for call in step.get("tool_calls", []):
+                fn = call["function"]
+                try:
+                    fn["arguments"] = json.loads(fn["arguments"])
+                except json.JSONDecodeError:
+                    fn["arguments"] = {}
+        signals = extract_tool_signals(steps, extra=turn.signals)
+        if signals:
+            body["tool_signals"] = [
+                {k: _public(v) if isinstance(v, str) else v for k, v in signal.items()}
+                for signal in signals
+            ]
+        for step in steps:
+            for call in step["tool_calls"]:
+                fn = call["function"]
+                args = fn["arguments"]
+                # 无调用号的孤立记录只标识工具活动，不把无法归属的参数记成文件依据。
+                fn["arguments"] = {
+                    k: _public(v) for k, v in args.items() if k in PATH_KEYS and isinstance(v, str)
+                } if call["id"] and isinstance(args, dict) else {}
+    if all(record["at"] is not None for record in records):
+        body.update(mode="auto", source=session, messages=records)
+        if steps:
+            # 空列表表示有工具调用但未涉及可定位文件；无工具的普通轮次不带此字段。
+            body["tool_files"] = extract_files(steps)
+    else:
+        # 旧日志缺少发生时间，不能以文件修改时间冒充。仍用稳定请求号恢复。
+        body["messages"] = [{"role": "user", "content": turn.user}, *steps]
+        if turn.answer:
+            body["messages"].append({"role": "assistant", "content": turn.assistant})
+    signature = _digest([getattr(client, "expected_instance", None), getattr(client, "expected_scope", None), body])
+    retry = cursors.pending(source, path, signature, turn.end)
+    if retry and hasattr(client, "recover_write"):
+        receipt = await client.recover_write(body)
+    else:
+        receipt = await client.write(**body)
+    if receipt.get("status") not in ("pending", "running", "done"):
+        raise TranscriptError("Hub 未确认本轮提交，游标保留在原位置")
+    result = receipt.get("result") or {}
+    return int(not result.get("skipped") and result.get("outcome") != "skipped")
+
+
 async def scan_file(
     client: HubWriter,
     *,
@@ -1516,6 +1745,7 @@ async def scan_file(
     path: Path,
     cursors: CursorStore,
     complete: bool = False,
+    complete_through: int | None = None,
     idle_seconds: int = 300,
     batch_turns: int = 5,
     max_turns: int = 0,
@@ -1523,21 +1753,9 @@ async def scan_file(
     excluded_projects: str = "",
     fallback_workspace: str | None = None,
 ) -> int:
-    """Ingest the turns appended to ``path`` since its cursor; returns turns written.
-
-    Private/excluded turns advance the cursor but count as 0, so ``--limit`` caps
-    stored turns rather than scanned turns and skipped history is never refilled.
-
-    The open last turn is held back (cursor stays before it) unless the caller
-    knows it ended (``complete``: a Stop / run.completed hook) or the transcript
-    has been idle for ``idle_seconds``. Each batch of up to ``batch_turns`` turns of
-    one session is one write with a content-derived request id. The cursor moves
-    only past batches the Core holds durably; an unreachable Core raises and the
-    next scan resends from there (same ids, so nothing is stored twice).
-
-    A transcript the reader cannot parse raises ``TranscriptError`` with the cursor
-    unmoved: a half-written file parses on a later scan.
-    """
+    """按原路径串行接收。Codex、Claude 每轮独立确认；旧来源保留原批量和空闲语义。"""
+    if in_wiki_directory(path):
+        return 0
     spec = SOURCE_SPECS[source]
     if source == "agentica" and _is_agentica_excluded(path):
         return 0
@@ -1553,7 +1771,10 @@ async def scan_file(
         return excluded[ws] or not turn.user
 
     written = 0
-    with cursors.lock(source, key):
+    async with cursors.lock(source, key):
+        shared = source in TRANSCRIPT_HOSTS
+        if shared:
+            generation, uncertain, pending = cursors.transcript(source, Path(key))
         cursor = cursors.get(source, key)
         try:
             messages, reached = spec.read(path, cursor.position if cursor else 0)
@@ -1561,20 +1782,54 @@ async def scan_file(
             # Host formats are third-party and rewritten in place; whatever the
             # parser trips on is a property of this file, not of the scan.
             raise TranscriptError(f"{source} {path}: {type(exc).__name__}: {exc}") from exc
+        if shared and complete_through is not None:
+            if cursor and cursor.position >= complete_through:
+                return 0
+            messages = [m for m in messages if m.end <= complete_through]
+            reached = min(reached, complete_through)
+        if shared and pending is not None:
+            # Stop 标记未必写入原文件。断线后按上次已结束的位置还原原请求。
+            for ix, msg in enumerate(messages):
+                if msg.end == pending:
+                    messages.insert(ix + 1, Message("turn/end", "", msg.session_id, None, pending, pending))
+                    break
+            else:
+                raise TranscriptError("在途轮次的结束位置已不可用，未补交")
         if source == "dsh":
             turns, stop = _dsh_turns(messages, reached)
         else:
             turns, open_turn = build_turns(messages)
-            ended = complete or time.time() - path.stat().st_mtime >= idle_seconds
-            if open_turn and ended and (open_turn.assistant or skip(open_turn)):
+            # 旧日志没有轮号和结束事件，沿用静默收尾。带轮号的消息仍须等明确结束。
+            legacy_answer = (open_turn and open_turn.answer and not open_turn.answer.turn_id
+                             and not any(m.turn_id for m in open_turn.inputs))
+            ended = complete or ((not shared or legacy_answer) and time.time() - path.stat().st_mtime >= idle_seconds)
+            if open_turn and ended and (shared or open_turn.assistant or skip(open_turn)):
                 turns.append(open_turn)
                 open_turn = None
             stop = open_turn.start if open_turn else reached
 
+        if shared:
+            for turn in turns:
+                if max_turns and written >= max_turns:
+                    return written
+                if turn.start < uncertain and any(not msg.message_id for msg in turn.inputs):
+                    logger.warning("文件已换代，跳过无法辨别的新旧记录区间 %s..%s", turn.start, turn.end)
+                    accepted = 0
+                elif skip(turn):
+                    accepted = 0
+                else:
+                    accepted = await _submit_turn(client, turn, cursors, source, generation,
+                                                  key, fallback_workspace, raw_only)
+                cursors.advance(source, key, turn.end, accepted)
+                written += accepted
+            if not turns or stop != turns[-1].end:
+                cursors.advance(source, key, stop, 0)
+            return written
+
         # Live capture and a manual DSH scan must replay the same request ID,
         # even if the Core committed the receipt before the cursor advanced.
         async def submit_batch(batch: list[Turn]) -> int:
-            messages_in = sanitize_messages([m for turn in batch for m in turn.messages()])
+            messages_in = sanitize_messages([m for turn in batch for m in turn.messages()], redact=cursors.redact_secrets)
             raw_signals = [s for turn in batch for s in turn.signals]
             resolved_signals = (
                 extract_tool_signals(messages_in, extra=raw_signals)
@@ -1701,6 +1956,8 @@ def locate_transcript(
     if not session_id or not root.is_dir():
         return None
     escaped = glob.escape(str(session_id))
+    if source == "codex":
+        return next(root.rglob(f"rollout-*-{escaped}.jsonl"), None)
     if source == "cline":
         return next(root.glob(f"{escaped}/{escaped}.messages.json"), None)
     if source == "copilot":

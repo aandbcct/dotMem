@@ -127,7 +127,17 @@ def strip_private_tags(text: str) -> str:
     """
     if not text or "<private" not in text.lower():
         return text
-    public: list[str] = []
+    public = []
+    start = 0
+    for left, right in _private_ranges(text):
+        public.append(text[start:left])
+        start = right
+    public.append(text[start:])
+    return re.sub(r"\n{3,}", "\n\n", "".join(public)).strip()
+
+
+def _private_ranges(text: str):
+    """按最外层标签计算删除区间，未闭合时删除到末尾。"""
     depth = 0
     start = 0
     for tag in _PRIVATE_TAG_RE.finditer(text):
@@ -135,14 +145,13 @@ def strip_private_tags(text: str) -> str:
             if depth:
                 depth -= 1
                 if not depth:
-                    start = tag.end()
+                    yield start, tag.end()
         else:
             if not depth:
-                public.append(text[start:tag.start()])
+                start = tag.start()
             depth += 1
-    if not depth:
-        public.append(text[start:])
-    return re.sub(r"\n{3,}", "\n\n", "".join(public)).strip()
+    if depth:
+        yield start, len(text)
 
 
 def is_private_prompt(text: str) -> bool:
@@ -349,6 +358,65 @@ def sanitize_messages(
     return sanitized
 
 
+def sanitize_spans(text: str, spans: list, *, redact: bool = True) -> tuple[str, list]:
+    """按实际替换位置移动每个端点，不能用净化后搜索定位重复原句。"""
+    from memhub.client import _INJECTION_BLOCK_RE
+
+    mapped = [list(span) if span is not None else None for span in spans]
+
+    def replace(edits):
+        nonlocal text
+        chunks = []
+        last = shift = 0
+        for start, end, replacement in edits:
+            chunks.extend((text[last:start], replacement))
+            last = end
+            delta = len(replacement) - (end - start)
+            for span in mapped:
+                if span is None:
+                    continue
+                for i, point in enumerate(span):
+                    if point >= end + shift:
+                        span[i] += delta
+                    elif point > start + shift:
+                        # 部分覆盖被遮蔽片段时不保留半个标记。
+                        span[i] = start + shift + (len(replacement) if i else 0)
+            shift += delta
+        if chunks:
+            chunks.append(text[last:])
+            text = "".join(chunks)
+
+    if "<private" in text.lower():
+        replace((a, b, "") for a, b in _private_ranges(text))
+        replace((m.start(), m.end(), "\n\n") for m in re.finditer(r"\n{3,}", text))
+        left = len(text) - len(text.lstrip())
+        right = max(left, len(text.rstrip()))
+        replace([(0, left, ""), (right, len(text), "")])
+    replace((m.start(), m.end(), "") for m in _INJECTION_BLOCK_RE.finditer(text))
+    replace(
+        (m.start(2), m.end(2), f"<elided {len(m[2])} chars>")
+        for m in _DATA_IMAGE_URL_RE.finditer(text)
+    )
+    # 字符串化的结构图片经过 JSON 重排，内部已没有可沿用的文本坐标。
+    stripped = strip_image_payloads(text)
+    if stripped != text:
+        # 不能把局部选区扩大到整条消息。整条选区仍然有效。
+        for span in mapped:
+            if span and span != [0, len(text)]:
+                span[:] = [0, 0]
+        replace([(0, len(text), stripped)])
+    if not redact:
+        return text, mapped
+    if not any(mapped):
+        return redact_secrets(text), mapped
+    for name, pattern in BUILTIN_SECRET_PATTERNS:
+        replace(
+            (m.end(1) if pattern.groups else m.start(), m.end(), f"<redacted type='{name}'/>")
+            for m in pattern.finditer(text)
+        )
+    return text, mapped
+
+
 __all__ = [
     "BUILTIN_SECRET_PATTERNS",
     "elide_data_image_urls",
@@ -356,6 +424,7 @@ __all__ = [
     "is_private_turn",
     "redact_secrets",
     "sanitize_messages",
+    "sanitize_spans",
     "sanitize_text",
     "strip_image_payloads",
     "strip_private_tags",

@@ -12,7 +12,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -281,6 +281,9 @@ class Settings(BaseSettings):
     # user text is kept first. Leaves room for drafts and heads inside
     # ``jev_max_question_chars``.
     procedure_source_max_chars: int = 24_000
+    # 结构化召回默认按条数返回，只有显式配置才限制正文；Hook 另有提示词预算。
+    hub_recall_max_chars: int | None = Field(default=None, gt=0)
+    hub_recall_max_lines: int | None = Field(default=None, gt=0)
     # Hub prompt-hook progressive disclosure (experimental calibration knobs):
     # shared char/line cap across project view + dynamic recall + L0 excerpts,
     # and score threshold above which procedures expand their full solution.

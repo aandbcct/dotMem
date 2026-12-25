@@ -14,6 +14,7 @@ import logging
 import math
 import re
 import weakref
+from contextvars import ContextVar
 from dataclasses import replace
 
 from memhub.coding.types import PROCEDURE_KIND, procedure_detail
@@ -35,6 +36,16 @@ from memhub.sdk_models import EvolutionItem, MemoryItem, SearchMemories
 from memhub.types import Layer, MemoryNode, MemoryStatus
 
 logger = logging.getLogger("memhub.retrieval.hybrid")
+
+# 只在一次 Hub 取材中共享，独立 SDK 请求不改变历史查询语义。
+hub_query: ContextVar[dict | None] = ContextVar("hub_query", default=None)
+
+
+def _ordinary(where):
+    if hub_query.get() is None:
+        return where
+    return where | {key: {"$ne": True} for key in ("quiet", "archived", "outdated")}
+
 
 # Hybrid layer routing
 _PROFILE_LAYERS = [Layer.L2_PROFILE]
@@ -147,13 +158,15 @@ class _LexicalCache:
         self.max_entries = max_entries
         self._stores: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
-    def get(self, vector, where: dict) -> tuple[list[MemoryNode], LexicalIndex]:
+    def get(self, vector, where: dict, *, prepare=None) -> tuple[list[MemoryNode], LexicalIndex]:
         entries = self._stores.setdefault(vector, {})
-        key = json.dumps(where, sort_keys=True, default=str)
+        key = (json.dumps(where, sort_keys=True, default=str), prepare is not None)
         generation = vector.generation
         hit = entries.pop(key, None)
         if hit is None or hit[0] != generation:
             nodes = vector.get_many(where, limit=None)
+            if prepare is not None:
+                nodes = prepare(nodes)
             index = LexicalIndex([f"{n.content} {' '.join(n.tags)}".strip() for n in nodes])
             record_cache_rebuild(after_write=hit is not None)
             hit = (generation, nodes, index)
@@ -199,6 +212,16 @@ def _current_versions(
             continue
         for nid in node.superseded_by:
             inherited[nid] = max(inherited.get(nid, 0.0), float(hit["score"]))
+    if hub_query.get() is not None:
+        scores = {}
+        for hit in hits:
+            old = hit["node"]
+            fid = (old.custom or {}).get("fact_id", old.node_id)
+            scores[fid] = max(scores.get(fid, 0.0), hit["score"])
+        if scores:
+            for fid, ids in vector.version_sets(list(scores)).items():
+                for nid in ids:
+                    inherited[nid] = max(inherited.get(nid, 0.0), scores[fid])
     if not inherited:
         return []
     nodes = vector.get_by_ids(sorted(inherited))
@@ -210,6 +233,9 @@ def _current_versions(
             or not node.is_latest
             or node.app_id not in where.get("app_id", {}).get("$in", [])
             or node.user_id != where.get("user_id")
+            or (hub_query.get() is not None and (
+                node.agent_id != "" or any((node.custom or {}).get(k) for k in ("quiet", "outdated", "archived"))
+            ))
             or not _valid_at(node, as_of)
         ):
             continue
@@ -551,6 +577,7 @@ async def _procedure_route(
     """
     if limit <= 0:
         return []
+    where = _ordinary(where)
     current_where = where | {"is_latest": True}
     pool_size = max(limit * 4, 20)
     nodes = await asyncio.to_thread(
@@ -710,6 +737,10 @@ async def search_hybrid(
         created_after=created_after,
         exclude_kinds=[PROCEDURE_KIND],
     ) | {"is_latest": False}
+
+    normal_where = _ordinary(normal_where)
+    profile_where = _ordinary(profile_where)
+    superseded_where = _ordinary(superseded_where)
 
     async def _vdb_semantic() -> list[dict]:
         nodes = await asyncio.to_thread(

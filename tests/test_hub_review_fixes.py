@@ -301,6 +301,7 @@ def test_doctor_reports_broken_hub_json_and_host_config(
     (home / ".cursor" / "mcp.json").write_text('{"mcpServers": {},}', encoding="utf-8")
     empty = tmp_path / "bin"
     empty.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", str(empty))
     for key in ("JEV", "LLM", "EMBED"):

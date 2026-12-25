@@ -19,8 +19,12 @@ import logging
 import re
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
+
+import portalocker
 
 from memhub.coding.preproc import (
     coding_dialogue,
@@ -32,8 +36,10 @@ from memhub.coding.writer import ProcedureWriter
 from memhub.config import Settings
 from memhub.isolation import build_filter
 from memhub.locks import LockRegistry
+from memhub.locking import exclusive_file
 from memhub.registry import _UNSET, ComponentFactory
 from memhub.retrieval.reader import Reader
+from memhub.storage.vector_store import check_shared_marker, is_shared_store
 from memhub.sdk_models import (
     MemoryDecision,
     ChatMessage,
@@ -48,7 +54,7 @@ from memhub.sdk_models import (
     write_status,
 )
 from memhub.system2.system2_writer import System2Writer
-from memhub.types import MemoryStatus
+from memhub.types import Layer, MemoryStatus
 from memhub.writer.memory_writer import MemoryWriter
 
 logger = logging.getLogger("memhub.client")
@@ -73,6 +79,10 @@ def strip_memory_injection(text: str, *, keep_private: bool = False) -> str:
 
 class MissingCredentialsError(RuntimeError):
     """Raised when MemoryClient is constructed without the required Jev / LLM / embedding providers."""
+
+
+# 仅在 Hub 持锁构造客户端的同步调用内设置，不向 SDK 暴露跳过目录保护的参数。
+_opening_hub_store: ContextVar[Path | None] = ContextVar("opening_hub_store", default=None)
 
 
 class MemoryClient:
@@ -117,9 +127,33 @@ class MemoryClient:
             settings = Settings(**overrides)
         elif overrides:
             settings = Settings.model_validate({**settings.model_dump(), **overrides})
+        # 服务和离线 SDK 共用实例锁。根目录含队列等文件，真正的记忆库位于 store。
+        store = Path(settings.storage_dir).expanduser().resolve()
+        self._offline_root: Path | None = None
+        if is_shared_store(store) and store != _opening_hub_store.get():
+            if (store / "shared-memory.json").exists():
+                raise RuntimeError("请指定档案根目录下的 store 子目录")
+            self._offline_root = store.parent
         self.settings = settings
         self.mode = mode or settings.mode
 
+        with contextlib.ExitStack() as stack:
+            if self._offline_root:
+                try:
+                    stack.enter_context(exclusive_file(self._offline_root / "hub.lock", wait=False))
+                except portalocker.exceptions.AlreadyLocked as exc:
+                    raise RuntimeError("档案已被占用，请关闭当前写者或通过 Hub 访问") from exc
+                from memhub.hub.visibility import RetiredClaimsIndex
+
+                self._retired = RetiredClaimsIndex()
+                check_shared_marker(self._offline_root, (self._offline_root / "instance-id").read_text(encoding="utf-8").strip())
+                if not (store / "versions.db").is_file() or not (store / "chroma/chroma.sqlite3").is_file():
+                    raise RuntimeError("档案存储不完整，请先核实 store 目录")
+            self._init_components(embed, llm, jev)
+            self._store_lock = stack.pop_all()
+
+    def _init_components(self, embed, llm, jev):
+        settings = self.settings
         self.factory = ComponentFactory(
             settings=settings,
             embed=embed,
@@ -287,25 +321,7 @@ class MemoryClient:
         start = time.perf_counter()
         resolved_app_id = self._resolve_app_id(app_id)
 
-        trajectory: list[dict] | None = None
-        raw_turns: list[dict] | None = None
-        if messages:
-            raw_turns = [
-                dict(m) if isinstance(m, dict) else {"role": m.role, "content": m.content}
-                for m in messages
-            ]
-            raw_turns = [m for m in raw_turns if m.get("role") != "system"]
-        if raw_turns and self.procedures is not None and has_any_tool_message(raw_turns):
-            # Only text is scrubbed; structured parts stay intact.
-            for turn in raw_turns:
-                if isinstance(turn.get("content"), str):
-                    turn["content"] = strip_memory_injection(turn["content"])
-            trajectory = raw_turns
-            # A coding session is remembered by its dialogue: what the user
-            # asked and the answers they read. That is what L0_RAW keeps and
-            # what both extractors see; the tool trajectory contributes touched
-            # files and compact objective execution signals.
-            messages = coding_dialogue(raw_turns)
+        messages, raw_turns, trajectory = self._write_messages(messages)
         signals = extract_tool_signals(raw_turns, extra=tool_signals) or None
 
         normalized: list[ChatMessage] | None = None
@@ -391,6 +407,25 @@ class MemoryClient:
             procedure_ids=list(procedure.node_ids) if procedure is not None else [],
         )
 
+    def _write_messages(self, messages):
+        """原话暂存和后续提炼必须使用相同的对话视图与工具信号。"""
+        trajectory: list[dict] | None = None
+        raw_turns: list[dict] | None = None
+        if messages:
+            raw_turns = [
+                dict(m) if isinstance(m, dict) else {"role": m.role, "content": m.content}
+                for m in messages
+            ]
+            raw_turns = [m for m in raw_turns if m.get("role") != "system"]
+        if raw_turns and self.procedures is not None and has_any_tool_message(raw_turns):
+            # 只清理文本，保留结构化工具参数。
+            for turn in raw_turns:
+                if isinstance(turn.get("content"), str):
+                    turn["content"] = strip_memory_injection(turn["content"])
+            trajectory = raw_turns
+            messages = coding_dialogue(raw_turns)
+        return messages, raw_turns, trajectory
+
     async def add_raw(
         self,
         *,
@@ -414,14 +449,7 @@ class MemoryClient:
         request_id = request_id or str(uuid.uuid4())
         start = time.perf_counter()
         resolved_app_id = self._resolve_app_id(app_id)
-        raw_turns = (
-            [
-                dict(m) if isinstance(m, dict) else {"role": m.role, "content": m.content}
-                for m in messages
-            ]
-            if messages
-            else None
-        )
+        messages, raw_turns, _ = self._write_messages(messages)
         signals = extract_tool_signals(raw_turns, extra=tool_signals) or None
         text, _normalized, _turns = _prepare_write_text(
             content,
@@ -637,6 +665,28 @@ class MemoryClient:
             procedure_min_score=procedure_min_score,
         )
 
+        if self._offline_root:
+            from memhub.hub.visibility import current_nodes
+
+            # 直接查版本和原话仍可追溯。普通搜索不能通过附带的旧值、冲突项或摘要绕开停用。
+            groups = vars(memories).values()
+            items = [item for group in groups for item in group]
+            ids = {item.memory_id for item in items}
+            fields = ("previous", "conflicts", "evolution_chain")
+            ids.update(ref.node_id for item in items for field in fields for ref in getattr(item, field) or [])
+            nodes = self.factory.vector.get_by_ids(list(ids))
+            allowed = {n.node_id: n for n in current_nodes(self, list(nodes.values()), self._retired)}
+            for group in groups:
+                group[:] = [item for item in group if item.memory_id in allowed]
+                for item in group:
+                    if allowed[item.memory_id].layer == Layer.L0_RAW:
+                        item.content = allowed[item.memory_id].content
+                    for field in fields:
+                        refs = getattr(item, field)
+                        if refs:
+                            setattr(item, field, [ref for ref in refs if ref.node_id in allowed] or None)
+            if trace:
+                trace.final_count = sum(map(len, groups))
         return SearchResult(
             success=True,
             request_id=request_id,
@@ -707,18 +757,16 @@ class MemoryClient:
             latest_only=not include_history,
         )
         nodes = self.factory.vector.get_many(where, limit=limit)
+        if self._offline_root and not include_history:
+            from memhub.hub.visibility import current_nodes
+
+            nodes = current_nodes(self, nodes, self._retired)
         return [Reader.memory_node_to_item(node) for node in nodes]
 
-    async def update(self, memory_id: str, content: str) -> UpdateResult:
-        """Append an explicit user correction and return its new version ID."""
+    async def _replacement(self, node, content: str):
+        # 共用原 SDK 的版本生成及方法索引，来源和用途在调用处核定。
         from dataclasses import replace
 
-        node = self.factory.vector.get(memory_id)
-        if node is None:
-            return UpdateResult(success=False, error_code=404)
-        if not content.strip() or not node.is_latest:
-            return UpdateResult(success=False, error_code=409)
-        scope = (node.app_id, node.user_id, node.agent_id)
         custom = dict(node.custom or {})
         index_text = content
         if node.kind == PROCEDURE_KIND:
@@ -726,7 +774,7 @@ class MemoryClient:
             draft = revised_procedure(node, content)
             custom["procedure"] = asdict(draft.detail())
             content, index_text = draft.content(), draft.index_text()
-        replacement = replace(
+        return replace(
             node,
             node_id=str(uuid.uuid4()),
             content=content,
@@ -743,6 +791,32 @@ class MemoryClient:
                 "explicit_update": True,
             },
         )
+
+    async def _offline_edit(self, node, content=None):
+        from memhub.hub.visibility import use
+        from memhub.writer.shared import edit_request, process_write
+
+        payload = edit_request(node.node_id, content)
+        if content is None or use(node) == "outdated":
+            payload["expected_use"] = use(node)
+        return await process_write(self, payload, scope=(node.app_id, node.user_id, node.agent_id))
+
+    async def update(self, memory_id: str, content: str) -> UpdateResult:
+        """Append an explicit user correction and return its new version ID."""
+        node = self.factory.vector.get(memory_id)
+        if node is None:
+            return UpdateResult(success=False, error_code=404)
+        if not content.strip() or not node.is_latest:
+            return UpdateResult(success=False, error_code=409)
+        scope = (node.app_id, node.user_id, node.agent_id)
+        if self._offline_root:
+            if node.layer == Layer.L0_RAW:
+                return UpdateResult(success=False, error_code=409)
+            result = await self._offline_edit(node, content)
+            if result["outcome"] != "saved":
+                return UpdateResult(success=False, error_code=409)
+            return UpdateResult(success=True, memory_id=result["changes"][0]["memory_id"])
+        replacement = await self._replacement(node, content)
         if not self.factory.vector.apply_version_plan(
             nodes=[replacement],
             expected={node.node_id: node.revision},
@@ -763,6 +837,11 @@ class MemoryClient:
             return DeleteResult(success=False, error_code=404)
         if not node.is_latest:
             return DeleteResult(success=False, error_code=409)
+        if self._offline_root:
+            result = await self._offline_edit(node)
+            if result["outcome"] != "saved":
+                return DeleteResult(success=False, error_code=409)
+            return DeleteResult(success=True)
         if not self.factory.vector.apply_version_plan(
             nodes=[],
             expected={memory_id: node.revision},
@@ -793,6 +872,20 @@ class MemoryClient:
             where["user_id"] = user_id
         if agent_id is not None:
             where["agent_id"] = agent_id
+        if self._offline_root:
+            # 档案只能归档。按原版本提交粒度批量撤下当前项，保留原话和历史。
+            groups = {}
+            for node in self.factory.vector.get_metadata_nodes(where | {"is_latest": True}):
+                scope = (node.app_id, node.user_id, node.agent_id)
+                groups.setdefault(scope, {})[node.node_id] = node.revision
+            deleted = 0
+            for scope, expected in groups.items():
+                if not self.factory.vector.apply_version_plan(
+                    nodes=[], expected=expected, archives=list(expected), scope=scope,
+                ):
+                    return DeleteBulkResult(success=False, deleted=deleted, error_code=409)
+                deleted += len(expected)
+            return DeleteBulkResult(success=True, deleted=deleted)
         nodes = self.factory.vector.get_many(where)
         node_ids = [node.node_id for node in nodes]
         self.factory.vector.delete(node_ids)
@@ -859,17 +952,13 @@ class MemoryClient:
 
     async def aclose(self) -> None:
         """Release storage resources. Idempotent; call once at application shutdown."""
-        provider = self.factory._jev
-        if provider is not None and hasattr(provider, "aclose"):
-            await provider.aclose()
-        for provider in (self.factory._embed, self.factory._llm):
-            if (
-                provider is not _UNSET
-                and provider is not None
-                and hasattr(provider, "aclose")
-            ):
-                await provider.aclose()
-        self.factory.close()
+        with self._store_lock:
+            try:
+                for provider in (self.factory._jev, self.factory._embed, self.factory._llm):
+                    if provider is not _UNSET and provider is not None and hasattr(provider, "aclose"):
+                        await provider.aclose()
+            finally:
+                self.factory.close()
 
 
 def _prepare_write_text(

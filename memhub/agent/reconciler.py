@@ -79,7 +79,8 @@ _TARGET_INSTRUCTIONS = (
     "Select a target only when this proposal repeats, replaces, negates, retracts or conflicts with it, "
     "or is an older report of that same state. Match the SAME dimension: a residence state targets a "
     "residence state, never a move event. A distinct completed event, a new dimension, an explicit "
-    "limited exception or a complementary detail is NONE, even when the topic is related."
+    "limited exception or a complementary detail is NONE, even when the topic is related. "
+    "A project milestone never replaces the project definition or an unrelated milestone."
 )
 # Instructions of the target/action/coverage questions plus JSON framing.
 _QUESTION_OVERHEAD = 4000
@@ -339,6 +340,10 @@ class Reconciler:
             "valid_until": node.valid_until,
             "update_type": (node.custom or {}).get("update_type"),
             "owner": node.owner,
+            "subject": (node.custom or {}).get("subject"),
+            "mood": (node.custom or {}).get("mood"),
+            "use": next((k for k in ("archived", "outdated", "quiet")
+                         if (node.custom or {}).get(k)), None),
             "conflicts_with": (node.custom or {}).get("conflicts_with", []),
         }
         return {key: value for key, value in material.items() if value not in (None, "", [])}
@@ -422,7 +427,7 @@ class Reconciler:
             len(json.dumps({"current_time": current_time, "proposals": meta}, ensure_ascii=False))
             + _QUESTION_OVERHEAD
         )
-        if base_chars > self.max_state_chars:
+        if base_chars > self.max_state_chars and not any("same_source" in m for m in meta):
             raise DecisionContextError(
                 "source and proposals exceed the Jev context budget; split the source"
             )
@@ -436,11 +441,41 @@ class Reconciler:
             # Procedures have their own decision stream (memhub.coding.writer).
             exclude_kinds=[PROCEDURE_KIND],
         )
+        shared = any("same_source" in item for item in meta)
+        if shared:
+            # 限制版仅供写入比较，不能以新消息复述绕过归档。
+            where.pop("is_latest")
+            where["$or"] = [{"is_latest": True}, {"archived": True}]
         embeddings: dict[str, list[float]] = {}
         near = await self._neighbours(
             where=where, meta=meta, excluded=set(exclude_ids or []), embeddings=embeddings
         )
+        # 已知出处是核对依据，即使后来被更正或没有进入近邻也必须可选。
+        pinned = {nid for m in meta for nid in m.get("same_source", [])}
+        if pinned:
+            fixed = self.vector.get_by_ids(list(pinned))
+            for item in meta:
+                ids = item.get("same_source", [])
+                near[item["id"]] = [fixed[nid] for nid in ids] + [
+                    n for n in near[item["id"]] if n.node_id not in ids
+                ]
         by_id: dict[str, MemoryNode] = {n.node_id: n for ns in near.values() for n in ns}
+
+        roles = {}
+        if shared and by_id:
+            for edge in self.vector.relations(versions=by_id):
+                if edge["from_type"] == "version" and edge["to_type"] == "entity":
+                    roles.setdefault(edge["from"], []).append(
+                        {"id": edge["to"], "role": edge["relation"]})
+
+            # 只有该版本自身定义的名称才是身份依据，进度与身份可能指向同一对象。
+            names = self.vector.entity_names({r["id"] for rs in roles.values() for r in rs})
+            for mid, entities in roles.items():
+                for entity in entities:
+                    for term in names[entity["id"]]:
+                        if term["basis"] == mid:
+                            entity.update(name=term["name"], type=term["type"], identity=True)
+                            break
 
         # Earlier proposals of the same write are relation targets only when similar.
         vec = {pid: np.asarray(v, dtype=float) for pid, v in embeddings.items()}
@@ -458,6 +493,7 @@ class Reconciler:
                     contexts[node.node_id] = dict(
                         self._context_node(node),
                         history_versions=self.history(node, scope)[:_HISTORY_LIMIT],
+                        **({"entities": roles[node.node_id]} if node.node_id in roles else {}),
                     )
                 opts[node.node_id] = self._option(contexts[node.node_id])
             earlier = sorted(
@@ -493,15 +529,26 @@ class Reconciler:
                 "proposals": [p for p in meta if p["id"] in refs or p in proposals],
                 "current": [contexts[nid] for nid in contexts if nid in head_ids],
             }
+            if any("same_source" in m for m in proposals):
+                if len(json.dumps(state, ensure_ascii=False)) + _QUESTION_OVERHEAD > self.max_state_chars:
+                    if len(chunk) > 1:
+                        half = len(chunk) // 2
+                        await decide(chunk[:half])
+                        await decide(chunk[half:])
+                        return
             # Keep the state inside the Jev budget by dropping the least similar heads.
             while (
                 state["current"]
                 and len(json.dumps(state, ensure_ascii=False)) + _QUESTION_OVERHEAD
                 > self.max_state_chars
             ):
+                if state["current"][-1]["id"] in pinned:
+                    raise DecisionContextError("same-source evidence exceeds decision budget")
                 dropped = state["current"].pop()["id"]
                 for item in proposals:
                     options[item["id"]].pop(dropped, None)
+            if len(json.dumps(state, ensure_ascii=False)) + _QUESTION_OVERHEAD > self.max_state_chars:
+                raise DecisionContextError("single proposal exceeds decision budget")
             questions = {
                 f"{item['id']}:target": {
                     "type": "choice",
@@ -521,9 +568,11 @@ class Reconciler:
                     raise DecisionContextError("unknown target returned by decision provider")
                 targets_by_pid[item["id"]] = [] if choice == "NONE" else [str(choice)]
 
-            def older(targets: list[str]) -> bool:
-                return memory_at is not None and any(
-                    by_id[t].memory_at is not None and by_id[t].memory_at > memory_at
+            def older(item: dict) -> bool:
+                targets = targets_by_pid[item["id"]]
+                at = item.get("memory_at", memory_at)
+                return at is not None and any(
+                    by_id[t].memory_at is not None and by_id[t].memory_at > at
                     for t in targets
                     if t in by_id
                 )
@@ -532,11 +581,11 @@ class Reconciler:
                 f"{item['id']}:action": _action_question(
                     item["id"],
                     has_targets=True,
-                    allow_delete=not any(
+                    allow_delete="same_source" not in item and not any(
                         t in proposal_ids for t in targets_by_pid[item["id"]]
                     ),
                     allow_skip=True,
-                    older_than_target=older(targets_by_pid[item["id"]]),
+                    older_than_target=older(item),
                 )
                 for item in proposals
                 if targets_by_pid[item["id"]]
@@ -577,7 +626,20 @@ class Reconciler:
         if chunks:
             await asyncio.gather(*(decide(c) for c in chunks))
         result = [op for op in ops if op is not None]
-        for op in result:
+        for op, item in zip(result, meta, strict=True):
+            if shared:
+                pid = item["id"]
+                # 同批已复用的提议继承原作者和身份，不能借复述绕过保护。
+                contexts[pid] = contexts[op.memory_id] if op.op == "SKIP" else item
+                for target in op.supersedes:
+                    prior = contexts[target]
+                    identities = {(e["type"], e["name"]) for e in prior.get("entities", [])
+                                  if e.get("identity")}
+                    incoming = {(e["type"], e.get("previous_name", e["name"]))
+                                for e in item["entities"] if e.get("identity") or e.get("previous_name")}
+                    if ((item["speaker"] == "assistant" and prior.get("owner") == "user")
+                            or not identities.issubset(incoming)):
+                        op.decision["effective"] = "RAW_ONLY"
             if op.op == "ADD":
                 op.embedding = embeddings.get(op.proposal_ids[0])
         return result

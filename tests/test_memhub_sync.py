@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
+from contextlib import AsyncExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -470,7 +472,8 @@ def test_connect_disconnect_and_status_without_a_running_core(tmp_path):
     assert out["sync"]["kind"] == "dir" and sync_dir.is_dir()
     assert "not running" in out["first_sync"]
     assert load_sync_config(hub) == SyncConfig(kind="dir", target=str(sync_dir.resolve()))
-    assert oct((hub / "hub.json").stat().st_mode & 0o777) == "0o600"
+    if os.name != "nt":
+        assert oct((hub / "hub.json").stat().st_mode & 0o777) == "0o600"
 
     missing = runner.invoke(cli_main.app, ["connect", "http", "https://x",
                                            "--hub-dir", str(hub)])
@@ -941,3 +944,70 @@ def test_git_compaction_rejection_prunes_orphan_objects_and_raises_sync_error(tm
     # Local manifest and snapshot directory stay clean at the pre-compaction commit.
     assert ga.manifest()["snapshot"] is None
     assert not (tmp_path / "ga" / "snapshot").exists()
+
+
+@pytest.mark.parametrize("compact", [False, True])
+async def test_shared_fact_replication(tmp_path, fake_embed, fake_llm, fake_jev, compact, monkeypatch):
+    """同步基础记忆、版本和停用范围，原件仍由来源 Hub 保管。"""
+    from memhub.hub import sync as sync_module
+
+    if compact:
+        monkeypatch.setattr(sync_module, "SNAPSHOT_SPLIT_BYTES", 512)
+    cfg = SyncConfig(kind="dir", target=str(tmp_path / "cloud"))
+    async with AsyncExitStack() as stack:
+        async def device(name):
+            root = tmp_path / name
+            core = _client(root, fake_embed, fake_llm, fake_jev)
+            stack.push_async_callback(core.aclose)
+            app = create_hub_app(hub_dir=root, client=core, api_key="fixture", sync=cfg)
+            await stack.enter_async_context(app.router.lifespan_context(app))
+            client = HubClient(base_url="http://hub", api_key="fixture", transport=httpx.ASGITransport(app=app))
+            return await stack.enter_async_context(client)
+
+        a = await device("a")
+        await a.sync()
+        text = "青禾周五试用。"
+        fake_llm.responses["extract"] = {"facts": [dict(content=text, speaker="user", quote=text)]}
+        source = dict(client="desktop", session="s", message="m", role="user", at=1797800000)
+        job = await a.write(content=text, mode="remember", request_id="r", source=source, wait=True)
+        first = job["result"]["changes"][0]["memory_id"]
+        ref = (await a.get_memory(first))["evidence"][0]["source_id"]
+        second = (await a.update_memory(first, "青禾周六试用。"))["memory_id"]
+        proof = tmp_path / "proof.md"
+        proof.write_text("这是只留在本地的材料", encoding="utf8")
+        uploaded = await a.upload_file(proof, request_id="upload")
+        version = uploaded["result"]["file"]["file_version"]
+        attached = await a.write(mode="attach", file_version=version, target=second, request_id="attach", wait=True)
+        assert attached["result"]["outcome"] == "saved"
+        await a.sync(compact=compact)
+        b = await device("b")
+        await b.sync()
+        assert (await b.get_memory(first, view="current"))["memory_id"] == second
+        with pytest.raises(httpx.HTTPStatusError) as original:
+            await b.file(version)
+        assert original.value.response.status_code == 404
+        original_row, = (await b.get_conversation(ref, context_turns=0))["conversations"]
+        assert original_row["content"] == text and original_row["retired_claims"] == [text]
+        assert original_row["span"] == [0, len(text)]
+        history = await b.get_memory(second, view="history", purpose="history")
+        assert {r["memory_id"] for r in history["items"]} == {first, second}
+        await b.write(content="不主动提", mode="quiet", target=second, expected_use="normal",
+                      request_id="quiet", source={**source, "message": "q"}, wait=True)
+        await b.sync()
+        await a.sync()
+        assert (await a.get_memory(second, purpose="explicit"))["use"] == "quiet"
+        with pytest.raises(httpx.HTTPStatusError) as denied:
+            await a.get_memory(second)
+        assert denied.value.response.status_code == 404
+        with pytest.raises(httpx.HTTPStatusError) as restricted:
+            await a.get_conversation(ref, context_turns=0)
+        assert restricted.value.response.status_code == 404
+        await a.write(content="归档", mode="archive", target=second, expected_use="quiet",
+                      request_id="archive", source={**source, "message": "a"}, wait=True)
+        await a.sync()
+        await b.sync()
+        assert (await b.get_memory(first, view="current"))["state"] == "no_current"
+        assert (await b.get_memory(second, purpose="history"))["use"] == "archived"
+        with pytest.raises(httpx.HTTPStatusError) as hidden:
+            await b.get_conversation(ref, context_turns=0)
+        assert hidden.value.response.status_code == 404

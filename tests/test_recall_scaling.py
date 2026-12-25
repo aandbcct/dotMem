@@ -114,11 +114,11 @@ def test_project_view_is_reused_until_the_store_changes(tmp_path: Path, monkeypa
     Store.generation = 2
     assert cache.get(Client, str(repo)) == (["s2"], None)
     assert cache.get(Client, "/other") == (["s3"], None)
-    assert calls == [str(repo), str(repo), "/other"]
+    assert calls == [str(repo), str(repo), str(Path("/other"))]
     expired = ProjectViewCache(max_age=0)
     expired.get(Client, "/w")
     expired.get(Client, "/w")
-    assert calls[-2:] == ["/w", "/w"]
+    assert calls[-2:] == [str(Path("/w"))] * 2
 
 
 async def test_status_separates_recall_paths_and_embedding_time(
@@ -137,10 +137,12 @@ async def test_status_separates_recall_paths_and_embedding_time(
     )])
     perf_counter = time.perf_counter
     embed_time = 0.0
+    queries = []
 
     async def embed(text: str) -> list[float]:
         nonlocal embed_time
         embed_time += 0.25
+        queries.append(text)
         return fake_embed.embed_sync(text)
 
     monkeypatch.setattr(fake_embed, "embed", embed)
@@ -153,18 +155,19 @@ async def test_status_separates_recall_paths_and_embedding_time(
         await remote.recall(query="端口", workspace=workspace)
         await remote.recall(query="端口", workspace=workspace)
         vector.upsert([_node(9, "external write", dim=fake_embed.dim)])
-        await remote.recall(query="端口", workspace=workspace)
+        await remote.recall(query="部署地址", workspace=workspace)
+        assert queries == ["端口", "端口", "部署地址"]
         last = (await remote.status())["recall"]
         await remote.recall(query="", limit=0, raw_limit=0, procedure_limit=0)
         assert (await remote.status())["recall"] == last
 
         assert last["at"] > 0
         samples = last["sample_seconds"]
-        # Scoped, wider, and raw lookup each goes through Reader.embed.
-        assert samples["embedding"] == pytest.approx([0.75] * 3, abs=0.02)
+        # 每次请求的范围内、跨范围、原话检索共用同一份问题向量。
+        assert samples["embedding"] == pytest.approx([0.25] * 3, abs=0.02)
         assert len(samples["cold"]) == len(samples["warm"]) == len(samples["after_write"]) == 1
         assert samples["after_write"] == [last["seconds"]]
-        assert all(samples[k][0] >= 0.75 for k in ("warm", "after_write", "cold"))
+        assert all(samples[k][0] >= 0.25 for k in ("warm", "after_write", "cold"))
 
         monotonic = time.monotonic
         with monkeypatch.context() as clock:
@@ -207,31 +210,33 @@ async def test_raw_recall_reuses_retired_claims_until_a_write(
     )
     vector.upsert([raw, old, live, other_agent])
     claims_reads = []
-    get_many = vector.get_many
+    get_metadata_nodes = vector.get_metadata_nodes
 
-    def observe_claim_reads(where: dict, limit: int | None = 1000) -> list[MemoryNode]:
-        nodes = get_many(where, limit)
+    def observe_claim_reads(where: dict) -> list[MemoryNode]:
+        nodes = get_metadata_nodes(where)
         if where.get("layer") == {"$in": [Layer.L1_FACT.value, Layer.L2_PROFILE.value]}:
+            assert all(not n.content for n in nodes)
             claims_reads.append({n.node_id for n in nodes})
         return nodes
 
-    monkeypatch.setattr(vector, "get_many", observe_claim_reads)
+    monkeypatch.setattr(vector, "get_metadata_nodes", observe_claim_reads)
     app = create_hub_app(api_key="secret", hub_dir=tmp_path / "hub", client=core)
     async with app.router.lifespan_context(app), HubClient(
         base_url="http://hub", api_key="secret", transport=httpx.ASGITransport(app=app)
     ) as remote:
-        async def claims() -> list[str]:
+        async def claims():
             out = await remote.recall(query=query, limit=0, procedure_limit=0, raw_limit=1)
-            (row,) = out["conversations"]
-            assert row["memory_id"] == raw.node_id
-            return row["retired_claims"]
+            return out["conversations"]
 
-        assert await claims() == [old.content]
-        assert await claims() == [old.content]
+        for _ in range(2):
+            row, = await claims()
+            assert row["content"] == raw.content
+            assert row["retired_claims"] == [old.content]
         assert claims_reads == [{old.node_id}]
 
         await remote.delete_memory(live.node_id)
-        assert sorted(await claims()) == sorted([old.content, live.content])
+        # 归档内容无法在这条旧原话里准确隔离，自动请求不返回。
+        assert not await claims()
         assert claims_reads == [{old.node_id}, {old.node_id, live.node_id}]
     await core.aclose()
 

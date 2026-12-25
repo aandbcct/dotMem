@@ -135,6 +135,8 @@ class ProcedureWriter:
         workspace_id: str | None = None,
         branch: str | None = None,
         tool_signals: list[dict] | None = None,
+        files: list[str] | None = None,
+        sources: list[MemoryNode] | None = None,
     ) -> ProcedureOutcome:
         """Decide and commit the procedures of one trajectory.
 
@@ -169,7 +171,7 @@ class ProcedureWriter:
         )
         drafts = await self.extractor.extract(
             source,
-            files=extract_files(messages),
+            files=extract_files(messages) if files is None else files,
             workspace_id=workspace_id,
             branch=branch,
             session_id=raw.session_id,
@@ -189,7 +191,7 @@ class ProcedureWriter:
                 tool_signals=signals,
             )
             return await self._commit(
-                _settle(ops), drafts, heads, raw, scope, request_key
+                _settle(ops), drafts, heads, raw, scope, request_key, sources or [raw]
             )
 
     async def _commit(
@@ -200,7 +202,14 @@ class ProcedureWriter:
         raw: MemoryNode,
         scope: tuple[str, str, str],
         request_key: str,
+        sources: list[MemoryNode],
     ) -> ProcedureOutcome:
+        source_ids = [node.node_id for node in sources]
+        # 方法按整轮提炼，依赖该轮回复引用的固定版本，不得绕过停用限制。
+        dependencies = list(dict.fromkeys(
+            ref["memory_id"] for node in sources
+            for ref in (node.custom or {}).get("source", {}).get("references", [])
+        ))
         revisions = {m.memory_id: m.revision for m in heads}
         adds = [op for op in ops if op.action == "ADD"]
         embeddings = (
@@ -243,7 +252,8 @@ class ProcedureWriter:
                         custom={
                             # Stored whole (None kept): the reader requires every field.
                             "procedure": asdict(draft.detail()),
-                            "source_ids": [raw.node_id],
+                            "source_ids": source_ids,
+                            **({"depends_on": dependencies} if dependencies else {}),
                             "source_node_id": raw.node_id,
                             "update_type": op.update_type,
                             "conflicts_with": (
@@ -262,7 +272,7 @@ class ProcedureWriter:
                     update_type=op.update_type or None,
                     targets=[target] if target else [],
                     proposal_ids=[node_id or proposal],
-                    source_ids=[raw.node_id],
+                    source_ids=source_ids,
                     reason=op.reason,
                     confidence=op.confidence,
                 )
@@ -271,7 +281,7 @@ class ProcedureWriter:
             decisions.append(
                 MemoryDecision(
                     action="RAW_ONLY",
-                    source_ids=[raw.node_id],
+                    source_ids=source_ids,
                     reason="RAW_ONLY: no explicit candidates",
                 )
             )

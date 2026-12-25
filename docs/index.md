@@ -15,6 +15,8 @@
 
 ## 从哪里开始
 
+本仓保留本机 Hub 和[多设备同步](memhub-server.md)，也支持[多客户端直连](memhub-server.md#多客户端连接)。使用本仓扩展前请按[源码安装说明](memhub-server.md#首次启动)配置独立目录。
+
 | 我想… | 看这里 |
 |---|---|
 | 让我常用的 AI 工具共享记忆（含 `memhub ui` 与跨电脑同步） | [MemHub](https://github.com/shibing624/memhub/blob/main/docs/memhub.md) · [多设备同步](https://github.com/shibing624/memhub/blob/main/docs/memhub-server.md) |

@@ -9,7 +9,7 @@ import time
 from memhub.coding.types import procedure_detail
 from memhub.isolation import build_filter
 from memhub.registry import ComponentFactory
-from memhub.retrieval.hybrid_engine import search_hybrid
+from memhub.retrieval.hybrid_engine import hub_query, search_hybrid
 from memhub.retrieval.telemetry import measure_recall_embedding
 from memhub.sdk_models import MemoryItem, ReadResult, SearchMemories
 from memhub.types import Layer, MemoryNode, MemoryStatus
@@ -20,6 +20,22 @@ class Reader:
 
     def __init__(self, *, factory: ComponentFactory):
         self.factory = factory
+
+    async def _embedding(self, query):
+        cache = hub_query.get()
+        if cache is not None and "embedding" in cache:
+            return cache["embedding"]
+        with measure_recall_embedding():
+            size = self.factory.settings.embed_input_max_chars if cache is not None else len(query)
+            if len(query) <= size:
+                result = await self.factory.embed.embed(query)
+            else:
+                chunks = [query[i:i + size] for i in range(0, len(query), size)]
+                vectors = await self.factory.embed.embed_batch(chunks)
+                result = [sum(axis) / len(vectors) for axis in zip(*vectors, strict=True)]
+        if cache is not None:
+            cache["embedding"] = result
+        return result
 
     async def search(
         self,
@@ -50,8 +66,7 @@ class Reader:
         rid = request_id or "search"
         # Search has one query vector, so the write-side batching window only
         # adds latency here.
-        with measure_recall_embedding():
-            query_embedding = await self.factory.embed.embed(query)
+        query_embedding = await self._embedding(query)
         memories = await search_hybrid(
             factory=self.factory,
             query=query,
@@ -120,8 +135,7 @@ class Reader:
         created_after: int | None = None,
     ) -> SearchMemories:
         """Recall L0_RAW (retained source history) as evidence. Never mixed into default search."""
-        with measure_recall_embedding():
-            query_embedding = await self.factory.embed.embed(query)
+        query_embedding = await self._embedding(query)
         when = build_filter(
             app_ids=app_ids,
             user_id=user_id,
@@ -132,6 +146,9 @@ class Reader:
             created_after=created_after,
             latest_only=True,
         )
+        if hub_query.get() is not None:
+            # 有受限风险的原话只从已裁剪的词项索引取回，不用整条向量。
+            when["has_claims"] = {"$ne": True}
         top_k = max(limit, 10)
         nodes = await asyncio.to_thread(
             self.factory.vector.query,

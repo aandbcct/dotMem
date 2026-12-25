@@ -64,6 +64,10 @@ https://github.com/user-attachments/assets/1fba5e03-219d-414e-8c96-8e63a11200fd
 
 ### 1. 安装并接入本机 AI 工具
 
+**使用本仓版本**　先按[部署说明](docs/memhub-server.md#首次启动)从源码安装，再接入本机工具。Windows 使用项目虚拟环境里的 `memhub.exe serve`。下方的包安装命令用于上游发行版。
+
+同一台电脑上的工具默认共享本机 Hub。多台电脑可以按下文同步基础记忆，也可以[直连已有 Hub](docs/memhub-server.md#多客户端连接)，共用原件和完整档案。提问 Hook 会自动召回，只需按需调用时可单独配置 Hub MCP。
+
 ```bash
 pip install "memhub[all]"
 

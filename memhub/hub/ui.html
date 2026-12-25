@@ -391,7 +391,17 @@
     border: none;
     background: #f8fafc;
   }
-  .actions { display: flex; gap: 8px; margin-top: 12px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  #inspection { overflow-wrap: anywhere; }
+  #inspection .body { padding: 14px 16px; }
+  #inspection small { color: var(--dim); }
+  #inspection button { margin: 3px 4px 3px 0; }
+  #inspection label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  #inspection input, #inspection select {
+    padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+    max-width: 100%; font: inherit; color: var(--text); background: var(--panel);
+  }
+  #inspection input[name="query"] { width: min(480px, 65vw); }
   .empty {
     color: var(--muted);
     padding: 64px 20px;
@@ -481,30 +491,69 @@ const state = {
   composing: false,
 };
 
+function wikiTarget() {
+  const hash = new URLSearchParams(location.hash.slice(1));
+  for (const key of ["memory", "source", "file"]) {
+    const id = hash.get(key);
+    if (id && /^[A-Za-z0-9_-]+$/.test(id)) return key + "=" + id;
+  }
+  return "";
+}
+
+async function visitWiki() {
+  const target = wikiTarget();
+  if (!target || !state.token) return;
+  const [kind, id] = target.split("=");
+  if (kind === "file") return inspectFile(id, "explicit");
+  if (kind === "memory") return inspectVersion(id, "explicit");
+  dismissInspection();
+  const turn = inspectionTurn;
+  const data = await api("GET", "/v1/hub/conversations/" + id + "?purpose=explicit&context_turns=0");
+  if (turn === inspectionTurn) showInspection({items:[], conversations:data.conversations}, "explicit");
+}
+
 function readToken() {
   const hash = new URLSearchParams(location.hash.slice(1));
   const fromHash = hash.get("token");
   if (fromHash) {
     sessionStorage.setItem("hub-token", fromHash);
-    history.replaceState(null, "", location.pathname);
+    sessionStorage.setItem("hub-instance", hash.get("instance_id") || "");
+    sessionStorage.setItem("hub-app", hash.get("app_id") || "");
+    history.replaceState(null, "", location.pathname + (wikiTarget() ? "#" + wikiTarget() : ""));
   }
   return fromHash || sessionStorage.getItem("hub-token") || "";
 }
 
-async function api(method, path, body) {
+let connected = false;
+async function api(method, path, body, binary = false) {
+  if (!connected && path !== "/v1/hub/identity") {
+    const id = await api("GET", "/v1/hub/identity");
+    // 上游本机链接只有令牌，首次连接后保持同一实例和分区。远端仍须预先指定。
+    if (!sessionStorage.getItem("hub-instance") && !sessionStorage.getItem("hub-app") &&
+        ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname) && id.instance_id && id.scope?.app_id) {
+      sessionStorage.setItem("hub-instance", id.instance_id);
+      sessionStorage.setItem("hub-app", id.scope.app_id);
+    }
+    if (!id.instance_id || id.instance_id !== sessionStorage.getItem("hub-instance") ||
+        id.scope?.app_id !== sessionStorage.getItem("hub-app") || id.scope.user_id !== "default" ||
+        id.scope.agent_id !== "" || !Array.isArray(id.capabilities) ||
+        !id.capabilities.includes("shared_memory")) throw new Error("请从本人已启用共享记忆的 Hub 重新打开");
+    connected = true;
+  }
   const res = await fetch(path, {
     method,
-    body: body === undefined ? undefined : JSON.stringify(body),
+    body: body instanceof FormData ? body : JSON.stringify(body),
     headers: {
       "Authorization": "Bearer " + state.token,
-      "Content-Type": "application/json",
+      ...(body instanceof FormData ? {} : {"Content-Type": "application/json"}),
     },
-  });
+  }).catch(err => { connected = false; throw err; });
   if (!res.ok) {
+    if ([401,403].includes(res.status) || res.status >= 500) connected = false;
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || res.status);
   }
-  return res.json();
+  return binary ? res.blob() : res.json();
 }
 
 function toast(text) {
@@ -530,8 +579,28 @@ function title(row) {
   return row.content;
 }
 
+async function write(mode, content, fields = {}) {
+  const request_id = "ui-" + crypto.randomUUID();
+  const client = localStorage.getItem("hub-client") || "ui-" + crypto.randomUUID();
+  localStorage.setItem("hub-client", client);
+  sessionStorage.setItem("hub-request", request_id);
+  const source = {client, session:"browser", message:request_id, role:"user", at:Math.floor(Date.now()/1000)};
+  const job = await api("POST", "/v1/hub/writes", {mode, request_id, content, source, wait:true, ...fields});
+  if (job.result?.outcome === "conflict") {
+    const current = job.result.current;
+    throw new Error("版本、状态或关联已变，未执行。请重新选择。" +
+      (current ? "\n当前版本 " + current.memory_id + " · " + current.use + "\n" + current.content : ""));
+  }
+  if (job.status !== "done" || job.result.outcome !== "saved")
+    throw new Error("未确认保存，查回执核对 " + (job.result?.outcome || job.status));
+  return job.result.changes[0];
+}
+
 async function load() {
-  const data = await api("GET", "/v1/hub/memories");
+  dismissInspection();
+  const history = state.history;
+  const data = await api("GET", "/v1/hub/memories" + (history ? "?purpose=history" : "?purpose=auto"));
+  if (history !== state.history) return;
   state.rows = data.memories;
   state.byId = Object.fromEntries(state.rows.map(r => [r.id, r]));
   render();
@@ -616,6 +685,10 @@ function detail(row) {
   } else {
     html += `<pre>${esc(row.content)}</pre>`;
   }
+  html += "<h4>版本号</h4><pre>" + esc(row.id) + "</pre>";
+  if (row.kind !== "raw") html += `<div class="actions">
+    <button data-inspect="${esc(row.id)}">管理用途与关联</button>
+    <button data-history="${esc(row.id)}">查此项历史</button></div>`;
   html += chain(row);
   const sources = row.source_ids.map(id => state.byId[id]).filter(Boolean);
   if (sources.length) {
@@ -641,7 +714,7 @@ function card(row) {
   const id = esc(row.id);
   const tools = row.is_latest ? `<div class="card-tools">
     ${row.kind !== "raw" ? `<button class="icon-btn" type="button" data-edit="${id}" title="编辑记忆" aria-label="编辑记忆">${EDIT_SVG}</button>` : ""}
-    <button class="icon-btn delete" type="button" data-del="${id}" title="删除记忆" aria-label="删除记忆">${DELETE_SVG}</button>
+    <button class="icon-btn delete" type="button" data-del="${id}" title="删除记忆（归档）" aria-label="删除记忆">${DELETE_SVG}</button>
   </div>` : "";
   return `<div class="card ${isOpen ? "open" : ""} ${row.is_latest ? "" : "old"} ${isHit ? "hit" : ""}" data-card="${esc(row.id)}">
     <div class="card-header">
@@ -681,9 +754,16 @@ function mountShell() {
             ${SEARCH_SVG}
             <input type="search" id="q" aria-label="搜索记忆" placeholder="搜索记忆 · 回车语义搜索">
           </div>
-          <label class="chk"><input type="checkbox" id="hist"> 显示历史版本</label>
+          <label class="chk"><input type="checkbox" id="hist"> 含历史与归档</label>
+          <button data-named="1" title="输入名称或描述后点名查找，含不再主动提及的事项">点名查询</button>
+          <button data-version="1">按版本查</button>
+          <button data-files="1">原件</button>
+          <button data-topics="1">专题</button>
+          <button data-remember="1">记住</button>
+          <button data-receipt="1">查回执</button>
           <button data-reload="1">刷新</button>
         </div>
+        <section id="inspection" aria-live="polite"></section>
         <div class="summary" id="summary"></div>
         <div id="list"></div>
       </div>
@@ -710,13 +790,26 @@ function mountShell() {
       q.focus();
     }
   });
-  document.getElementById("hist").addEventListener("change", e => {
+  document.getElementById("hist").addEventListener("change", async e => {
     state.history = e.target.checked;
+    state.hits = null;
+    state.editing = null;
+    state.open.clear();
+    // 收起历史时立即清除旧正文和来源，网络失败也不留下历史内容。
+    state.rows = [];
+    state.byId = {};
+    dismissInspection();
     render();
+    try {
+      await load();
+    } catch (err) {
+      alert("读取记忆失败：" + err.message);
+    }
   });
 }
 
 function onSearchInput(val) {
+  dismissInspection();
   state.text = val;
   if (state.hits && val.trim() !== state.semanticQuery) {
     state.hits = null;
@@ -726,6 +819,7 @@ function onSearchInput(val) {
 }
 
 function clearSearch() {
+  dismissInspection();
   state.hits = null;
   state.semanticQuery = "";
   state.text = "";
@@ -801,9 +895,10 @@ function render(resetScroll = false) {
   const root = document.getElementById("root");
   if (!state.token) {
     state.shellMounted = false;
+    const command = wikiTarget() ? "memhub ui --target " + wikiTarget() : "memhub ui";
     root.innerHTML = `<div class="login">
       <h2>需要 Hub 访问令牌</h2>
-      <p>请在终端运行 <code>memhub ui</code>，会自动携带令牌打开此页面。</p>
+      <p>请在终端运行 <code>${esc(command)}</code>，会自动携带令牌打开此页面。</p>
     </div>`;
     return;
   }
@@ -817,35 +912,454 @@ function render(resetScroll = false) {
   renderContent(resetScroll);
 }
 
-async function semantic(query) {
+// 点名及历史只展示本次返回的片段，不合并到普通浏览列表或本地搜索。
+let inspectionTurn = 0;
+function dismissInspection() {
+  inspectionTurn++;
+  const panel = document.getElementById("inspection");
+  if (panel) {
+    panel.innerHTML = "";
+    panel.onclick = null;
+  }
+}
+
+// 原件只在本人选取后传输，摘录和整件下载分开。
+function filePanel(heading) {
+  const panel = document.getElementById("inspection");
+  panel.innerHTML = '<div class="body"><strong>' + esc(heading) + '</strong></div>';
+  document.getElementById("main-scroll").scrollTop = 0;
+  return panel;
+}
+
+function fileButton(panel, label, action) {
+  const button = document.createElement("button");
+  button.textContent = label;
+  button.onclick = async () => {
+    button.disabled = true;
+    try { await action(); }
+    catch (error) { alert("失败：" + error.message); }
+    finally { button.disabled = false; }
+  };
+  panel.appendChild(button);
+}
+
+function uploadButton(panel, previous) {
+  const picker = document.createElement("input");
+  picker.type = "file";
+  picker.hidden = true;
+  panel.appendChild(picker);
+  fileButton(panel, previous ? "选择修订版" : "上传原件", () => picker.click());
+  picker.onchange = async () => {
+    const file = picker.files[0];
+    if (!file) return;
+    picker.value = "";
+    const form = new FormData();
+    const rid = "ui-" + crypto.randomUUID();
+    sessionStorage.setItem("hub-request", rid);
+    form.append("request_id", rid);
+    form.append("file", file);
+    if (previous) {
+      form.append("file_id", previous.file_id);
+      form.append("expected_version", previous.file_version);
+    }
+    try {
+      const job = await api("POST", "/v1/hub/files", form);
+      if (!job.result?.file) throw new Error(job.result?.outcome || job.status);
+      await inspectFile(job.result.file.file_version, "explicit");
+    } catch (err) { alert(err.message + " · 请查回执 " + rid); }
+  };
+}
+
+async function browseFiles(query = "", cursor = "") {
+  dismissInspection();
+  const turn = inspectionTurn;
+  const purpose = state.history ? "history" : "auto";
+  const params = new URLSearchParams({query, purpose});
+  if (cursor) params.set("cursor", cursor);
+  const data = await api("GET", "/v1/hub/files?" + params);
+  if (turn !== inspectionTurn) return;
+  const panel = filePanel("原件 · " + (query || "全部"));
+  uploadButton(panel);
+  fileButton(panel, "搜索原件", () => {
+    const term = prompt("文件名、标签、专题或正文", query);
+    if (term !== null) return browseFiles(term);
+  });
+  fileButton(panel, "按版本点名", () => {
+    const version = prompt("文件版本号");
+    if (version?.trim()) return inspectFile(version.trim(), state.history ? "history" : "explicit");
+  });
+  for (const row of data.items) {
+    const card = document.createElement("div");
+    card.className = "body";
+    card.innerHTML = "<pre>" + esc(row.match?.content) + "</pre>";
+    fileButton(card, row.name + " · " + row.size + " 字节", () =>
+      inspectFile(row.file_version, state.history ? "history" : "explicit", row.match));
+    panel.appendChild(card);
+  }
+  if (data.next_cursor) fileButton(panel, "下一页", () => browseFiles(query, data.next_cursor));
+}
+
+async function inspectFile(version, purpose, location = {}, cursor = "") {
+  dismissInspection();
+  const turn = inspectionTurn;
+  const path = "/v1/hub/files/" + encodeURIComponent(version);
+  const row = await api("GET", path + "?purpose=" + purpose);
+  if (turn !== inspectionTurn) return;
+  const panel = filePanel(row.name + " · " + row.file_version + " · " + row.parse_state);
+  fileButton(panel, "原件列表", () => browseFiles());
+  if (row.downloadable) fileButton(panel, "下载原件", async () => {
+    const blob = await api("GET", path + "/content?purpose=" + purpose, undefined, true);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = row.name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+  if (purpose !== "history") uploadButton(panel, row);
+  function evidenceButtons(container, ids, position) {
+    for (const id of ids) fileButton(container, "所支持的版本 " + id, () => inspectVersion(id, purpose));
+    if (purpose === "history") return;
+    async function submit(mode, target) {
+      const request_id = "ui-" + crypto.randomUUID();
+      sessionStorage.setItem("hub-request", request_id);
+      const job = await api("POST", "/v1/hub/writes", {
+        mode, request_id, wait:true, file_version:version, ...position, target
+      });
+      alert(JSON.stringify(job.result || job, null, 2));
+      if (turn === inspectionTurn) await inspectFile(version, purpose, location, cursor);
+    }
+    if (row.parse_state === "ready") fileButton(container, position ? "提取此段" : "提取全文",
+      () => submit("extract_file"));
+    fileButton(container, position ? "用此段补证" : "用整份补证", () => {
+      const id = prompt("要补证的所见记忆版本号");
+      if (id?.trim()) return submit("attach", id.trim());
+    });
+  }
+  evidenceButtons(panel, row.memory_ids);
+  if (row.parse_state !== "ready") return;
+  const params = new URLSearchParams({purpose});
+  if (location?.page) params.set("page", location.page);
+  if (location?.span) {
+    params.set("start", location.span[0]);
+    params.set("end", location.span[1]);
+  }
+  if (cursor) params.set("cursor", cursor);
+  const data = await api("GET", path + "/passages?" + params);
+  if (turn !== inspectionTurn) return;
+  for (const item of data.items) {
+    const card = document.createElement("div");
+    card.className = "body";
+    card.innerHTML = "<small>" + esc(item.page ? "第 " + item.page + " 页" : "第 " + item.line + " 行")
+      + " · " + esc(item.span.join("–")) + "</small><pre>" + esc(item.content) + "</pre>";
+    evidenceButtons(card, item.memory_ids, {page:item.page, span:item.span});
+    panel.appendChild(card);
+  }
+  if (data.next_cursor) fileButton(panel, "下一页", () => inspectFile(version, purpose, location, data.next_cursor));
+}
+
+// 专题只保存引用和条件，回到页面时重新读取当前成员。
+const topicsPath = "/v1/hub/topics";
+const labelsOf = value => [...new Set(value.split(/[,，]/).map(s => s.trim()).filter(Boolean))];
+
+async function editTopic(topic, {query = "", parent = "", member = ""} = {}) {
+  dismissInspection();
+  const turn = inspectionTurn;
+  const {items} = await api("GET", topicsPath);
+  if (turn !== inspectionTurn) return;
+  const t = topic || {id:crypto.randomUUID(), title:query, revision:0, position:0, parent_id:parent,
+    fact_ids:member ? [member] : [], tags:[], object_ids:[], query};
+  const panel = filePanel(topic ? "编辑专题" : "新建专题");
+  const form = document.createElement("div");
+  form.className = "body";
+  form.innerHTML = `
+    <p><label>标题 <input name="title" maxlength="200" value="${esc(t.title)}"></label>
+    <label>上级 <select name="parent"><option value="">顶层</option>
+      ${items.filter(x => x.id !== t.id).map(x =>
+        `<option value="${esc(x.id)}" ${x.id === t.parent_id ? "selected" : ""}>${esc(x.title)}</option>`).join("")}
+    </select></label>
+    <label>顺序 <input name="position" type="number" value="${esc(t.position)}"></label></p>
+    <p>满足查询、标签、对象任一条件，或手动加入的条目会进入专题。</p>
+    <p><label>语义查询 <input name="query" value="${esc(t.query)}"></label></p>
+    <p><label>标签（逗号分隔） <input name="tags" value="${esc(t.tags.join(", "))}"></label></p>
+    <p><label>对象编号（逗号分隔） <input name="objects" value="${esc(t.object_ids.join(", "))}"></label></p>`;
+  panel.appendChild(form);
+  const value = name => form.querySelector("[name=" + name + "]").value.trim();
+  fileButton(form, "保存", async () => {
+    if (!value("title") || !Number.isInteger(Number(value("position")))) throw Error("请填写标题和整数顺序");
+    await api("PUT", topicsPath + "/" + t.id, {revision:t.revision, title:value("title"), query:value("query"),
+      position:Number(value("position")), parent_id:value("parent") || null, tags:labelsOf(value("tags")),
+      object_ids:labelsOf(value("objects")), fact_ids:t.fact_ids});
+    await browseTopics(t.id);
+  });
+  fileButton(form, "取消", () => browseTopics(topic?.id));
+}
+
+async function updateMember(t, member) {
+  const ids = new Set(t.fact_ids);
+  if (ids.has(member)) ids.delete(member);
+  else ids.add(member);
+  await api("PUT", topicsPath + "/" + t.id, {revision:t.revision, title:t.title, fact_ids:[...ids]});
+  await browseTopics(t.id);
+}
+
+async function browseTopics(id = "", member = "") {
+  dismissInspection();
+  const turn = inspectionTurn;
+  const data = await api("GET", topicsPath + (id ? "/" + id : ""));
+  if (turn !== inspectionTurn) return;
+  const panel = filePanel(member ? "选择要加入的专题" : id ? data.title : "个人专题");
+  if (!id) fileButton(panel, "关闭", dismissInspection);
+  if (id) {
+    fileButton(panel, "专题目录", () => browseTopics());
+    if (data.parent_id) fileButton(panel, "上级专题", () => browseTopics(data.parent_id));
+    fileButton(panel, "编辑专题", () => editTopic(data));
+  }
+  fileButton(panel, id ? "新建子专题" : "新建专题", () => editTopic(null, {parent:id, member}));
+  const pub = data.publication;
+  if (pub.enabled) {
+    panel.insertAdjacentHTML("beforeend", `<p>Wiki · ${pub.pending ? "待更新" : "已发布"} ${esc(pub.errors.join("；"))}</p>`);
+    fileButton(panel, "重新发布", async () => {
+      await api("POST", topicsPath + ":publish");
+      await browseTopics(id, member);
+    });
+  }
+  function branch(parent, level) {
+    for (const t of (data.children || data.items).filter(t => t.parent_id === parent)) {
+      const line = document.createElement("div");
+      line.style.marginLeft = level * 16 + "px";
+      const joined = member && t.fact_ids.includes(member);
+      fileButton(line, t.title + (joined ? " · 已加入" : ""), () =>
+        member && !joined ? updateMember(t, member) : browseTopics(t.id));
+      panel.appendChild(line);
+      if (!id) branch(t.id, level + 1);
+    }
+  }
+  branch(id || null, 0);
+  if (!id) return;
+  if (data.query) panel.insertAdjacentHTML("beforeend", "<p>保存的查询 · " + esc(data.query) + "</p>");
+  showInspection(data, "auto", "", "", data);
+}
+
+async function inspectVersion(id, purpose, history = false, cursor = "") {
+  dismissInspection();
+  const turn = inspectionTurn;
+  const params = new URLSearchParams({purpose, view:history ? "history" : "exact"});
+  if (cursor) params.set("cursor", cursor);
+  const data = await api("GET", "/v1/hub/memories/" + encodeURIComponent(id) + "?" + params);
+  if (turn === inspectionTurn) showInspection(history ? data : {items:[data]}, purpose, "", id);
+}
+
+const usages = {quiet:"不主动提及", normal:"正常", archived:"已归档", outdated:"已过时"};
+const states = {current:"当前", historical:"历史版本", disputed:"说法有分歧", archived:"已归档", outdated:"已过时"};
+const actions = {quiet:"不再主动提及", resume:"恢复使用", outdated:"标为过时", archive:"归档", correct:"更正"};
+
+function showInspection(data, purpose, query, id, topic) {
+  const panel = document.getElementById("inspection");
+  const items = data.items || Object.values(data.memories).flat();
+  const handlers = [];
+  function button(label, onClick) {
+    const index = handlers.push(onClick) - 1;
+    return `<button data-action="${index}">${esc(label)}</button>`;
+  }
+  async function change(mode, content, fields) {
+    await write(mode, content, fields);
+    await load();
+    toast("已保存");
+  }
+  function control(item, mode) {
+    return button(actions[mode], () => {
+      const target = item.memory_id;
+      if (mode === "correct") {
+        const text = prompt("输入新的完整说法", item.content);
+        if (!text?.trim()) return;
+        return change(mode, text, {target, replacement:text,
+          ...(item.use === "outdated" ? {expected_use:"outdated"} : {})});
+      }
+      const label = mode === "resume" && item.use === "archived" ?
+        "原说法仍适用，恢复为新版本（不连带恢复其他条目）" : actions[mode];
+      if (confirm(label + "？\n" + item.content))
+        return change(mode, label + " " + target, {target, expected_use:item.use});
+    });
+  }
+  function relation(edge) {
+    const {revoked, ...before} = edge;
+    const target = edge.basis;
+    const label = edge.from + " → " + edge.relation + " → " + edge.to;
+    const update = (after, title) => {
+      if (!confirm(title + "？\n" + label + "\n仅影响依据 " + target)) return;
+      return change("relink", title + " " + label, {target, before:revoked ? null : before, after});
+    };
+    const tools = revoked ? button("恢复这条关联", () => update(before, "恢复关联")) :
+      button("改关系或角色", () => {
+        const value = prompt("按依据填写关系。结构角色可用 subject、participant、project、task、applicable_role、mention", edge.relation);
+        if (value?.trim() && value.trim() !== edge.relation)
+          return update({...before, relation:value.trim()}, "将关系改为 " + value.trim());
+      }) + (edge.from_type === "entity" && edge.to_type === "entity" ?
+        button("调换方向", () => update({...before, from:edge.to, to:edge.from}, "调换方向")) : "") +
+      button("撤销这份依据", () => update(null, "撤销关联"));
+    return `<p>${revoked ? "已撤销 · " : ""}${esc(label)}<br><small>支持版 ${esc(target)}</small></p><div class="actions">${tools}</div>`;
+  }
+  let html = `<div class="body"><strong>${purpose === "history" ? "含历史与归档" : purpose === "explicit" ? "本人点名" : "检索结果"}</strong>　
+    ${button("关闭", dismissInspection)}`;
+  if (data.truncated) html += "<p>结果不完整，不能据此判断唯一或不存在。</p>";
+  if (data.objects?.length === 0) html += "<p>本次未找到对象依据。</p>";
+  for (const o of data.objects || []) {
+    html += `<h4>${esc(o.name)} · ${esc(o.id)}</h4>${esc(o.snippet)} <small>依据 ${esc(o.basis)}</small>
+      ${button("查看身份依据", () => inspectVersion(o.basis, purpose))}
+      ${button("按此对象查询", () => semantic(query, purpose, o.id))}`;
+  }
+  for (const e of data.links || []) {
+    html += `<p>${esc(e.from_name)} → ${esc(e.relation)} → ${esc(e.to_name)} <small>依据 ${esc(e.basis.join("、"))}</small></p>`;
+  }
+  if (query && purpose === "auto") html += button("将查询保存为专题", () => editTopic(null, {query}));
+  if (topic) {
+    for (const opinion of data.insights) {
+      html += `<h4>推断 · ${esc(opinion.content)}</h4><p>${esc(opinion.conditions)}</p>`;
+      for (const mid of opinion.supports) html += button("依据 " + mid, () => inspectVersion(mid, purpose));
+      for (const mid of opinion.counterexamples) html += button("反例 " + mid, () => inspectVersion(mid, purpose));
+      if (opinion.open_question) html += "<p>待核实 · " + esc(opinion.open_question) + "</p>";
+    }
+    html += "<h4>时间线</h4>";
+    panel.insertAdjacentHTML("beforeend", html + "</div>");
+  } else {
+    panel.innerHTML = html + "</div>";
+  }
+  const entities = new Map(items.flatMap(item => (item.entities || []).map(e => [e.id, e])));
+  const names = new Map((data.objects || []).map(o => [o.id, o.name]));
+  for (const link of data.links || []) {
+    names.set(link.from, link.from_name);
+    names.set(link.to, link.to_name);
+  }
+  if (entities.size || query) {
+    const filter = key => {
+      for (const row of panel.querySelectorAll("[data-member]"))
+        row.hidden = !!key && !items[Number(row.dataset.member)].objects.includes(key);
+    };
+    let nav = button("全部", () => filter(""));
+    if (query) nav += button("按时间展开", () => {
+      const rows = [...panel.querySelectorAll("[data-member]")];
+      const when = row => items[Number(row.dataset.member)].memory_at || items[Number(row.dataset.member)].gmt_created;
+      for (const row of rows.sort((a,b) => when(b) - when(a))) panel.appendChild(row);
+    });
+    for (const e of entities.values()) {
+      const type = {person:"人物", project:"项目"}[e.type] || e.role;
+      nav += button(type + " · " + (e.name || names.get(e.id) || e.id), () => filter(e.id));
+    }
+    panel.insertAdjacentHTML("beforeend", "<div>" + nav + "</div>");
+  }
+  if (!items.length && !data.conversations?.length) panel.firstElementChild.insertAdjacentHTML("beforeend", "<p>本次未返回相关条目。</p>");
+  for (const [index,item] of items.entries()) {
+    const mid = item.memory_id;
+    const tools = [];
+    if (item.state === "current" && item.use === "normal" && item.fact_id && item.kind !== "raw") {
+      tools.push(button("编辑标签", () => {
+        const before = item.tags || [];
+        const value = prompt("标签用逗号分隔，留空清除", before.join(", "));
+        if (value === null) return;
+        return change("tag", "更新标签 " + mid, {target:mid, before, after:labelsOf(value)});
+      }));
+      tools.push(button("加入专题", () => browseTopics("", item.fact_id)));
+      if (topic?.fact_ids.includes(item.fact_id))
+        tools.push(button("取消手选（仍可能符合查询）", () => updateMember(topic, item.fact_id)));
+    }
+    if (!id) tools.push(button("查看用途与关联", () => inspectVersion(mid, purpose)));
+    tools.push(button("版本历史", () => inspectVersion(mid, "history", true)));
+    if (item.state !== "historical" && item.kind !== "raw") {
+      const allowed = {normal:["correct","quiet","outdated","archive"], quiet:["correct","resume","outdated","archive"],
+                       archived:["resume"], outdated:["correct"]};
+      for (const mode of allowed[item.use] || []) tools.push(control(item, mode));
+    }
+    for (const entity of item.entities || []) {
+      if ((entity.type !== "project" && entity.role !== "project") || item.state !== "current") continue;
+      tools.push(button("归档项目 " + entity.id, () => {
+        if (confirm("归档项目 " + entity.id + " 和项目专属条目？其他独立事项只移除关联。"))
+          return change("archive_project", "归档项目 " + entity.id, {object_id:entity.id});
+      }));
+    }
+    for (const evidence of item.evidence || []) {
+      if (evidence.file_version) {
+        tools.push(button("查看原件依据" + (evidence.page ? " · 第 " + evidence.page + " 页" : ""),
+          () => inspectFile(evidence.file_version, purpose, evidence)));
+        continue;
+      }
+      if (!evidence.source_id || !evidence.span) continue;
+      tools.push(button("查看原话 " + evidence.span.join("–"), async () => {
+        const [start,end] = evidence.span;
+        const params = new URLSearchParams({purpose, start, end, context_turns:0});
+        const source = await api("GET", "/v1/hub/conversations/" + encodeURIComponent(evidence.source_id) + "?" + params);
+        alert(source.conversations.map(c => c.content).join("\n"));
+      }));
+    }
+    panel.insertAdjacentHTML("beforeend", `<article class="body" data-member="${index}">
+      <h4>${esc(states[item.state])} · ${esc(usages[item.use])} · ${esc(day(item.memory_at || item.gmt_created))}</h4>
+      <small>${esc([item.role,item.mood,...(item.tags || [])].filter(Boolean).join(" · "))}</small>
+      <pre>${esc(item.content)}</pre><small>版本 ${esc(mid)}　${esc(item.path?.join(" → "))}</small>
+      <div class="actions">${tools.join("")}</div>
+      ${(item.relations || []).map(edge => item.state === "current" && item.use === "normal" ? relation(edge) :
+        `<p>${esc(edge.from)} → ${esc(edge.relation)} → ${esc(edge.to)}${edge.revoked ? "（已撤销）" : ""}</p>`).join("")}</article>`);
+  }
+  for (const row of data.conversations || [])
+    panel.insertAdjacentHTML("beforeend", `<div class="body"><h4>原话 · ${esc(row.role)}</h4><pre>${esc(row.content)}</pre></div>`);
+  if (data.next_cursor) panel.insertAdjacentHTML("beforeend",
+    button("更早的版本", () => inspectVersion(id, "history", true, data.next_cursor)));
+  panel.onclick = async e => {
+    const action = e.target.dataset.action;
+    if (action === undefined) return;
+    e.target.disabled = true;
+    try { await handlers[action](); }
+    catch (err) { alert("失败：" + err.message); }
+    finally { e.target.disabled = false; }
+  };
+  document.getElementById("main-scroll").scrollTop = 0;
+}
+
+async function semantic(query, purpose = "auto", objectId = "") {
   const q = query.trim();
-  if (!q) return;
+  if (!q) return toast("请先输入名称或描述");
+  if (state.history) purpose = "history";
+  dismissInspection();
+  const turn = inspectionTurn;
   toast("正在检索…");
   const data = await api("POST", "/v1/hub/recall", {
     query: q,
+    purpose,
+    ...(objectId ? {context:{objects:[objectId]}} : {}),
     limit: 20,
     raw_limit: 5,
     procedure_limit: 10,
     workspace: state.project === "*" ? null : state.project,
   });
+  if (turn !== inspectionTurn) return;
+  if (purpose !== "auto" || data.objects || data.links || data.truncated ||
+      Object.values(data.memories).some(group => group.some(row => row.entities?.length))) {
+    state.hits = null;
+    renderContent(false);
+    showInspection(data, purpose, q);
+    return;
+  }
   const ids = new Set();
   for (const group of Object.values(data.memories)) {
     for (const item of group) ids.add(item.memory_id);
   }
-  for (const item of data.conversations) ids.add(item.memory_id);
+  for (const item of data.conversations) ids.add(item.source_id || item.memory_id);
   state.hits = ids;
   state.semanticQuery = q;
   state.text = q;
   render(true);
+  fileButton(document.getElementById("inspection"), "将查询保存为专题", () => editTopic(null, {query:q}));
   toast(`语义检索命中 ${ids.size} 条`);
 }
 
 document.addEventListener("click", async e => {
-  const t = e.target.closest("[data-project],[data-source],[data-kind],[data-toggle],[data-edit],[data-del],[data-save],[data-cancel],[data-reload]");
+  const t = e.target.closest("[data-topics],[data-files],[data-project],[data-source],[data-kind],[data-toggle],[data-edit],[data-del],[data-save],[data-cancel],[data-history],[data-remember],[data-receipt],[data-reload],[data-version],[data-inspect],[data-named]");
   if (!t) return;
   const d = t.dataset;
   try {
-    if (d.project !== undefined) {
+    if (d.topics) {
+      await browseTopics();
+    } else if (d.files) {
+      await browseFiles(document.getElementById("q").value);
+    } else if (d.project !== undefined) {
       state.project = d.project;
       state.kind = "*";
       render(true);
@@ -874,33 +1388,53 @@ document.addEventListener("click", async e => {
       const id = d.cancel;
       state.editing = null;
       updateCardInPlace(id);
+    } else if (d.named) {
+      await semantic(document.getElementById("q").value, "explicit");
+    } else if (d.version) {
+      const id = prompt("输入所见版本号。查归档项请先勾选「含历史与归档」。");
+      if (id?.trim()) await inspectVersion(id.trim(), state.history ? "history" : "explicit");
+    } else if (d.inspect || d.history) {
+      await inspectVersion(d.inspect || d.history, d.history ? "history" : "explicit", !!d.history);
+    } else if (d.remember) {
+      const content = prompt("输入要保存的原文");
+      if (!content?.trim()) return;
+      await write("remember", content);
+      await load();
+      toast("已保存");
+    } else if (d.receipt) {
+      const id = prompt("原请求号", sessionStorage.getItem("hub-request") || "");
+      if (!id) return;
+      const receipt = await api("GET", "/v1/hub/writes/" + encodeURIComponent(id));
+      alert(JSON.stringify(receipt, null, 2));
     } else if (d.reload) {
       await load();
       toast("已刷新");
     } else if (d.save) {
       const content = document.getElementById("edit-" + d.save).value;
-      const res = await api("PUT", "/v1/hub/memories/" + d.save, { content });
+      const res = await write("correct", content, {target:d.save, replacement:content});
       state.editing = null;
       state.open.delete(d.save);
       state.open.add(res.memory_id);
       await load();
-      toast("已保存为新版本，会自动同步到其他设备");
+      toast("已保存为新版本");
     } else if (d.del) {
-      if (!confirm("删除这条记忆？它会归档在历史版本里，并同步到其他设备。")) return;
-      await api("DELETE", "/v1/hub/memories/" + d.del);
+      if (!confirm("归档这条记忆？历史版本仍会保留。")) return;
+      await api("DELETE", "/v1/hub/memories/" + encodeURIComponent(d.del));
       state.open.delete(d.del);
       if (state.editing === d.del) state.editing = null;
       await load();
-      toast("已删除");
+      toast("已归档");
     }
   } catch (err) {
-    toast("失败：" + err.message);
+    alert("失败：" + err.message);
   }
 });
 
 state.token = readToken();
 if (state.token) {
-  load().catch(err => {
+  const openTarget = () => visitWiki().catch(err => alert("该引用不可用，请核对版本或历史记录。" + err.message));
+  window.addEventListener("hashchange", openTarget);
+  load().then(openTarget).catch(err => {
     state.shellMounted = false;
     document.getElementById("root").innerHTML = `<div class="login">
       <h2>连接 Hub 失败</h2>

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -153,7 +154,8 @@ def _payload(result) -> dict:
 
 async def test_tools_cover_the_full_memory_lifecycle() -> None:
     tools = {t.name: t for t in await build_hub_mcp(client=StubCore()).list_tools()}
-    assert set(tools) == {
+    # 保证原工具始终可用，增加工具时不必修改上游能力清单。
+    assert {
         "memory_add",
         "memory_get",
         "memory_search",
@@ -162,7 +164,8 @@ async def test_tools_cover_the_full_memory_lifecycle() -> None:
         "memory_delete",
         "conversation_search",
         "memory_status",
-    }
+    } <= tools.keys()
+    assert {"file_search", "file_get"} <= tools.keys()
     assert "pending" in tools["memory_add"].description
     assert "procedure-index" in tools["memory_get"].description
     assert "memory_id" in tools["memory_update"].description
@@ -199,6 +202,8 @@ async def test_excluded_workspace_tools_never_contact_core(tmp_path, monkeypatch
         ("memory_update", {"memory_id": "a1b2c3d4", "content": "don't change"}),
         ("memory_delete", {"memory_id": "a1b2c3d4"}),
         ("memory_status", {}),
+        ("file_search", {"query": "private"}),
+        ("file_get", {"file_version": "V"}),
     ):
         assert _payload(await server.call_tool(name, args | {"workspace": str(private)})) == {
             "ok": False, "skipped": "excluded",
@@ -225,7 +230,7 @@ async def test_mcp_roots_gate_excluded_workspaces(tmp_path) -> None:
 
         async def list_roots(self):
             return SimpleNamespace(roots=[
-                SimpleNamespace(uri=f"file://{root}") for root in self.roots
+                SimpleNamespace(uri=Path(root).as_uri()) for root in self.roots
             ])
 
     class Ctx:
@@ -320,6 +325,20 @@ async def test_update_and_delete_are_one_call_each() -> None:
         ("update_memory", "m-current", "用户鼓励用浏览器验证前端"),
         ("delete_memory", "m-current"),
     ]
+
+
+async def test_invalid_proof_never_retries_as_plain_edit(tmp_path) -> None:
+    core = StubCore()
+    server = build_hub_mcp(client=core, hub_dir=tmp_path)
+    for proof in ({"quote": "旧句"}, {"locator": "unknown"}, {"quote": "旧句", "locator": "unknown"}):
+        for tool in ("memory_update", "memory_delete"):
+            args = {"memory_id": "m-current", **proof}
+            if tool == "memory_update":
+                args["content"] = "新内容"
+            assert _payload(await server.call_tool(tool, args))["ok"] is False
+    guarded = build_hub_mcp(client=core, resolve_write=lambda *_: None)
+    assert not _payload(await guarded.call_tool("memory_delete", {"memory_id": "m-current"}))["ok"]
+    assert not core.calls
 
 
 async def test_conversation_search_and_status() -> None:
@@ -445,6 +464,10 @@ class FakeCliCore:
         self.calls.append(("delete_memory", memory_id))
         return {"success": True, "memory_id": memory_id}
 
+    async def write(self, **kwargs):
+        self.calls.append((kwargs["mode"], kwargs["target"], kwargs.get("replacement")))
+        return {"status": "done", "result": {"outcome": "saved", "changes": [{"memory_id": "m-new"}]}}
+
     async def get_memory(self, memory_id: str) -> dict:
         self.calls.append(("get_memory", memory_id))
         return await StubCore().get_memory(memory_id)
@@ -499,6 +522,14 @@ def test_cli_memory_list_json(monkeypatch) -> None:
     assert [row["id"] for row in rows] == ["m-current"]
 
 
+@pytest.mark.parametrize("excluded", [True, False])
+def test_cli_remember_skipped_keeps_receipt_shape(monkeypatch, excluded) -> None:
+    monkeypatch.setattr(cli_hub, "_excluded_at_cwd", lambda _: excluded)
+    out = cli_runner.invoke(cli_main.app, ["remember", "<private>不提交</private>"])
+    assert out.exit_code == 0, out.output
+    assert json.loads(out.output) == {"result": {"skipped": "excluded" if excluded else "private"}}
+
+
 def test_cli_memory_update_and_delete(monkeypatch) -> None:
     core = FakeCliCore()
     monkeypatch.setattr(cli_hub, "make_client", lambda _hub: core)
@@ -513,6 +544,25 @@ def test_cli_memory_update_and_delete(monkeypatch) -> None:
     assert core.calls == [
         ("update_memory", "m-current", "用户鼓励用浏览器验证前端"),
         ("delete_memory", "m-current"),
+    ]
+
+
+def test_cli_edits_with_receipt(monkeypatch) -> None:
+    core = FakeCliCore()
+    monkeypatch.setattr(cli_hub, "make_client", lambda _hub: core)
+    updated = cli_runner.invoke(
+        cli_main.app, ["memory-update", "--receipt", "m-current", "用户鼓励用浏览器验证前端"]
+    )
+    assert updated.exit_code == 0, updated.output
+    assert json.loads(updated.output)["memory_id"] == "m-new"
+    assert json.loads(updated.output)["result"]["outcome"] == "saved"
+    deleted = cli_runner.invoke(cli_main.app, ["memory-delete", "--receipt", "m-current"])
+    assert deleted.exit_code == 0, deleted.output
+    assert json.loads(deleted.output)["success"] is True
+    assert json.loads(deleted.output)["result"]["outcome"] == "saved"
+    assert core.calls == [
+        ("correct", "m-current", "用户鼓励用浏览器验证前端"),
+        ("archive", "m-current", None),
     ]
 
 

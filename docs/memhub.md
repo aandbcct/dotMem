@@ -24,6 +24,17 @@
 
 ## 三步开始
 
+本仓版本先按[首次启动](memhub-server.md#首次启动)从源码安装，上游发行版可用下方包安装命令。Windows 用项目虚拟环境里的 `memhub.exe serve` 启动前台服务。
+
+- 提问 Hook 在模型看到问题前自动召回一次，沿用项目排除、私密标记、注入预算和会话去重。需要模型先判断本轮是否查询时，只配置 Hub MCP，不安装提问 Hook。两种方式访问同一 Hub。
+- 支持采集的工具在轮末异步提交；手动扫描沿用各客户端自己的游标。服务不可达时保留扫描进度。使用 `scan --raw-only` 可先留原话，之后通过 `memhub extract` 补提炼。
+- `pending` 或 `running` 只表示已受理。用 `memhub write-status <请求号>` 核实最终结果，确认 `done` 且 `saved` 后再说明保存成功。不能把未决、跳过或更正冲突当成成功。
+- `memhub remember "内容"` 受理即返回。需要等待结果时加 `--wait`。普通 `memory-update` 和 `memory-delete` 沿用原参数及返回格式。需要记录指令来源、查回执或恢复提交时，更正和删除可加 `--receipt`，断线后以相同参数和 `--retry <请求号>` 恢复。
+- 在网页勾选“含历史与归档”时才加载完整版本，取消后重新加载当前列表。原始对话可以删除（归档），不能改写。历史版本仍可查看。
+- Codex 和 Claude Code 按原消息位置记录同一轮的不同发言。涉及工具的工程会话复用原有方法提炼，普通对话不会为此多做一次判断。
+- 只给可信客户端开放 MCP 写工具。普通调用可用 `memory_add(content)`、`memory_update(memory_id, content)`、`memory_delete(memory_id)`，删除即归档。拿到本轮定位号时传 `locator`，更正和归档同时传本人指令 `quote`。传入的依据无法核实时会拒绝操作。
+- 仅本人点名时用 `memhub recall "查询" --purpose explicit`，明确查历史才用 `--purpose history`。普通查询默认按自动用途过滤。更正和归档须使用所见版本，过期时先重查。
+
 ```bash
 pip install "memhub[all]"
 
@@ -101,6 +112,8 @@ memhub ui
 工程经验区分已验证的方案、明确规则和尚未验证的猜测。
 
 ## 多台电脑共用一份记忆
+
+需要原件和完整档案时，可以[直连同一个 Hub](memhub-server.md#多客户端连接)。以下方式同步各台电脑的基础记忆，范围见[多设备同步](memhub-server.md)。
 
 每台电脑一条命令，连到同一个同步目标（任选一种）：
 
@@ -232,6 +245,11 @@ memhub connect git git@github.com:<你的用户名>/my-vibecoding-memory.git
 
   这些规则**不改宿主自己的会话日志、不删除既有记忆**，也不是对 SDK 直写、无来源目录的管理 API 或 `/ui` 设置权限。同步日志及快照不按目录过滤；如需避免其他设备采集该项目，每台设备都应配置排除。
 
+**本仓 Hub 会清理可识别的凭据。** 不要提交密钥。不能自动识别的敏感内容请使用私密标记或排除整个项目。
+
+<details markdown="1">
+<summary>上游发行版的凭据处理说明（原文保留，不适用于本仓 Hub）</summary>
+
 - **让 Agent 记住一个 API key**：直接说，不要加 `<private>`。默认配置下 key 原样保存，之后可以正常召回到。
 
 - **自动 Secret 脱敏默认关闭**（`redact_secrets: false`）。想防止工具片段里的密钥被长期保存（比如你贴过一段含 token 的 shell 命令），把它打开：
@@ -243,11 +261,15 @@ memhub connect git git@github.com:<你的用户名>/my-vibecoding-memory.git
 
   打开后，OpenAI / Anthropic / GitHub / AWS / Slack / JWT / URL 密码等 20+ 种高置信度凭证会在落盘前替换为 `<redacted type='...'/>`。只识别有固定格式的凭证：`password=hunter2`、`Authorization: Bearer ...`、`export FOO_TOKEN=...` 这种值本身没有特征的写法**不会**被替换，这类内容请用 `<private>` 包起来。**这时「记住我的 key」也会被替换成占位符**，两者不可兼得。
 
+</details>
+
 - **内联 Base64 图片**（浏览器截图等）无论开关如何都会被替换为 `<elided N chars>`，只影响体积，不影响语义。
 
 - **同步前确认仓库是私有的**：`memhub connect git` 会把记忆推到你自己指定的 Git 仓库。如果库里含密钥，仓库必须是私有的。
 
 ## 如何卸载
+
+远端客户端退出时移除连接环境变量。前台服务可按 Ctrl+C 停止。请先保留完整备份。
 
 如果不再需要 MemHub 后台服务或某个工具的自动接入，可以按需卸载（**不会删除 `~/.memhub/` 下的本地记忆库和配置文件**）：
 
@@ -286,6 +308,8 @@ memhub serve（唯一写者）
 前台调试用 `memhub serve`；日常用 `install-service`（macOS LaunchAgent / Linux systemd --user）。没有单独的 restart：再执行一次 `memhub install-service` 就会卸掉再拉起（macOS `launchctl unload` 后 `load`，Linux `systemctl --user restart`）。
 
 ### 发现与鉴权
+
+以下介绍默认本机服务。直连时，客户端从环境变量读取远端地址和凭据。服务端仅在显式指定固定密钥时可监听 `0.0.0.0`。
 
 - Core 只监听 `127.0.0.1:8765`，启动时自动生成 `runtime-token` 并发布 `runtime.json`，同机的 CLI、MCP 和 Hook 自动发现，不需要配置。
 - Bearer Token 只保存在权限为 `0600` 的 `~/.memhub/runtime-token`，不会复制到各宿主的配置里。

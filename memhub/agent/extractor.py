@@ -103,13 +103,14 @@ class Extractor:
         current_time: str,
         current_messages: list[ChatMessage] | None = None,
         feedback: str = "",
+        shared_mode: str = "",
     ) -> dict:
         """Extract System1 memories with a stable contract and separate user input.
 
         ``feedback`` is the decision provider's rejection of a previous extraction of
         the same source; it is appended verbatim so the regeneration can address it.
         """
-        llm_content = self._prepare_content(
+        llm_content = content if shared_mode else self._prepare_content(
             _message_native_content(current_messages, None)
             if current_messages is not None
             else content
@@ -153,10 +154,7 @@ class Extractor:
             "would make a recommendation, estimate, or unverified claim sound like an established fact. "
             "Record what the user states or does; do not generalize it into a broader preference or trait. "
             "When the user asks the assistant to forget, stop using or not remember something about them, that is a "
-            "withdrawal, not a new fact: do NOT extract the withdrawn detail (from this request or from earlier "
-            "messages of the same conversation) as a user fact, preference or profile item, and add ONE fact "
-            "stating only that the user withdrew it and the assistant must not use it, e.g. 'The user withdrew "
-            "consent for the assistant to remember or use that the user plays chess; do not personalize with it.' "
+            "withdrawal, not a new fact. Never extract maintenance instructions or their confirmations. "
             "Never turn assistant advice into a user possession or preference. "
             "When a plan uses an already-owned item ('my device'), retain that possession separately; ownership is not a future plan. "
             "Set speaker to the actual source; never present assistant-provided information as user-confirmed. "
@@ -196,6 +194,51 @@ class Extractor:
             '→ {"content":"The team handbook is titled 《團隊手冊》.","speaker":"user"}. '
             "Check that generated prose follows the current user's language. Use Simplified Chinese only for Chinese prose."
         )
+        if shared_mode:
+            # 共享请求的每一项都要能回到单条原话，不能混用旧版无定位的输出示例。
+            system = (
+                "Generate faithful explicit atomic candidates. 只返回 JSON 对象，根为三个数组："
+                "facts（事实、进度、评价）、identity（本人稳定属性）、intentions（本人打算），无则 []。"
+                "每项必填 message（消息头整数编号）、quote（该消息正文连续原句，重复则附 before 和 after 定位）、"
+                "content（用用户语言写清主体、条件、时间、否定及不确定性）、"
+                "type（fact/progress/evaluation/decision/promise）、mood（reported/possible/proposed/committed/observed/inferred）。"
+                "同句中可分别更正的主张必须分项，各保留自己的原句，必要时共用引句。已有项引用 known 的 memory_id。"
+                "保留犹豫与当时感受，不推断稳定属性。助手只取独立建议及其理由、承诺；"
+                "复述原话、转述查档结果和说明资料缺失都不是新证据，省略。"
+                "可选 valid_from、valid_until 仅填明确日期 YYYY-MM-DD。"
+                "对象用 entities 数组，元素含 name（引句原名）、type（如 project/person/module/service）、"
+                "role（subject/participant/project/task/applicable_role/mention）。"
+                "对象定义须独立列为 type=fact，用定义原句作 quote，仅此项标 identity:true，"
+                "description 逐字取其中可区分对象的短语，去掉说话人称谓，勿只取泛称；不得把定义并入进度或打算。"
+                "进度用 type=progress。任务主体和所属项目并列，分别列出 task/subject 和 project/project。"
+                "本人同条消息明确承接前文时，每项进展和下一步都带上省略的项目原名，quote 只取本项，不新建身份。"
+                "话题切换、否定归属或指代不清时不挂项目。"
+                "明确改名才给 previous_name；代称明确对应 context.objects 才给 object_id。"
+                "有向关系逐边列在 links 数组，from 和 to 均为本项实体原名，relation 逐字取原文谓语。"
+                "上下文、消息头和引用不作独立证据。"
+                "以下是一份独立的格式示例，不可当作当前证据。"
+                "示例本人消息 1：白帆是我的航海日志。海图绘制已完成。航线校对还在进行。"
+                "消息 2：林圆维护测深仪。消息 3：我还在考虑学潜水。\n"
+                '{"facts":[{"message":1,"quote":"白帆是我的航海日志。","content":"白帆是用户的航海日志。",'
+                '"type":"fact","mood":"reported","entities":[{"name":"白帆","type":"project","role":"subject","identity":true,"description":"航海日志"}]},'
+                '{"message":1,"quote":"海图绘制已完成。","content":"白帆海图绘制已完成。","type":"progress","mood":"reported",'
+                '"entities":[{"name":"海图绘制","type":"task","role":"subject"},{"name":"白帆","type":"project","role":"project"}]},'
+                '{"message":1,"quote":"航线校对还在进行。","content":"白帆航线校对还在进行。","type":"progress","mood":"reported",'
+                '"entities":[{"name":"航线校对","type":"task","role":"subject"},{"name":"白帆","type":"project","role":"project"}]},'
+                '{"message":2,"quote":"林圆维护测深仪。","content":"林圆维护测深仪。","type":"fact","mood":"reported",'
+                '"entities":[{"name":"林圆","type":"person","role":"subject"},{"name":"测深仪","type":"device","role":"mention"}],'
+                '"links":[{"from":"林圆","relation":"维护","to":"测深仪"}]}],"identity":[],'
+                '"intentions":[{"message":3,"quote":"我还在考虑学潜水。","content":"用户仍在考虑学潜水。",'
+                '"type":"fact","mood":"possible"}]}\n只提取下面真实消息有依据的项，不为凑齐样例补写内容。'
+            )
+            if shared_mode == "auto":
+                system += (
+                    "Omit refusals. 维护指令及其要求保存或修改的内容、操作确认、待确认、拒绝和礼貌回应均省略。"
+                    "denied_spans 是已拒批的正文码点区间，左闭右开。不要据此推断事实或操作成功。"
+                    "同条消息其余独立陈述照常提取，引句不得混入指令。"
+                )
+            else:
+                system += "本人明确选择保存，逐条提取选中的陈述，不筛价值，不能执行其他维护操作。"
         if feedback:
             system += f"\nA previous extraction of this source was rejected: {feedback}"
         user = f"Current time: {current_time or '(unknown)'}\n\nConversation:\n{llm_content}"

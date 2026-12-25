@@ -1,31 +1,30 @@
 # -*- coding: utf-8 -*-
-"""Loopback-first MemHub Core: bearer HTTP, durable evidence, one writer per store.
-
-Recall always reads this device's store. With a sync target in ``hub.json`` the
-Core also replicates the store's change log (``memhub.sync``); other devices'
-Cores can sync against this one through ``/v1/hub/log/*``."""
+"""个人档案服务。支持多端直连和基础记忆同步，整库恢复使用冷副本。"""
 
 from __future__ import annotations
 
 import asyncio
-import fcntl
+import json
 import os
 import secrets
+import sqlite3
 import time
 import uuid
 from collections import Counter, deque
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, closing
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+import portalocker
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from memhub import __version__
-from memhub.client import MemoryClient
+from memhub.client import MemoryClient, _format_dialogue, _opening_hub_store, _prepare_write_text
+from memhub.coding.preproc import has_any_tool_message
 from memhub.coding.types import PROCEDURE_KIND
 from memhub.config import Settings
 from memhub.errors import IdempotencyConflictError
@@ -42,18 +41,24 @@ from memhub.hub.browse import (
 from memhub.hub.capture import DshCapture
 from memhub.hub.config import (
     SyncConfig,
+    load_sync_config,
     format_time,
     hub_root,
     hub_settings,
     load_or_create_runtime_token,
-    load_sync_config,
     publish_runtime,
     unpublish_runtime,
 )
 from memhub.hub.queue import HubWriteQueue, evidence_fingerprint
-from memhub.hub.redact import is_private_turn, sanitize_messages, sanitize_text
+from memhub.hub.intake import HubContext, HubWriteRequest, is_shared, locate_unattributed, prepare_write
 from memhub.hub.sync import HubSyncer, SyncBackend, project_received
+from memhub.hub.redact import sanitize_text
+from memhub.hub import lookup, visibility
+from memhub.hub.visibility import retired_claims_by_source as retired_claims_by_source
+from memhub.retrieval.hybrid_engine import hub_query
 from memhub.isolation import build_filter
+from memhub.locking import exclusive_file
+from memhub.storage.vector_store import check_shared_marker
 from memhub.retrieval.reader import Reader
 from memhub.retrieval.telemetry import (
     RecallBucket,
@@ -69,22 +74,6 @@ HUB_USER_ID = "default"
 _PROJECT_CONVENTION_LIMIT = 12
 _PROJECT_PROFILE_QUOTA = 4
 _HUB_READ_LAYERS = (Layer.L1_FACT, Layer.L2_PROFILE, Layer.L3_DERIVED)
-
-
-class HubWriteRequest(BaseModel):
-    content: str = ""
-    messages: list[dict] | None = None
-    session_id: str = ""
-    memory_at: int | None = None
-    request_id: str
-    raw_only: bool = False
-    # Version boundary of procedures from a tool trajectory.
-    workspace_id: str | None = None
-    branch: str | None = None
-    tool_signals: list[dict] | None = None
-    assistant_models: list[str] | None = None
-    # ``False`` returns as soon as the evidence is durable; the job runs later.
-    wait: bool = False
 
 
 # A coding question rarely shares wording with the fact that answers it, so the
@@ -113,6 +102,8 @@ def _drop_stale_intentions(items: list[MemoryItem], now: float) -> list[MemoryIt
 
 
 class HubRecallRequest(BaseModel):
+    purpose: visibility.Purpose = "auto"
+    context: HubContext | None = None
     query: str
     limit: int = 10
     raw_limit: int = 5
@@ -139,41 +130,54 @@ class HubMemoryEdit(BaseModel):
 UI_PAGE = Path(__file__).with_name("ui.html")
 
 
-class HubProcessLock:
-    def __init__(self, path: Path) -> None:
-        self._path = path
-        self._handle = None
-
-    def acquire(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._handle = self._path.open("a")
-        try:
-            fcntl.flock(
-                self._handle.fileno(),
-                fcntl.LOCK_EX | fcntl.LOCK_NB,
-            )
-        except BlockingIOError as exc:
-            self._handle.close()
-            self._handle = None
-            raise RuntimeError(
-                f"another MemHub Core already owns {self._path.parent}"
-            ) from exc
-
-    def release(self) -> None:
-        if self._handle is not None:
-            fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
-            self._handle.close()
-            self._handle = None
-
-
-def _instance_id(root: Path) -> str:
+def _instance_id(root: Path, client: MemoryClient | None) -> str:
+    """独占锁内识别新目录、上游实例和已标记档案。"""
     path = root / "instance-id"
-    if path.is_file():
-        return path.read_text(encoding="utf-8").strip()
-    value = str(uuid.uuid4())
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(value + "\n")
+    marker = root / "shared-memory.json"
+    expected = os.environ.get("MEMHUB_HUB_INSTANCE_ID")
+    if expected is not None and (not expected or expected.strip() != expected):
+        raise RuntimeError("invalid Hub instance id")
+    value = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+    if path.exists() and (not value or (expected and expected != value)):
+        raise RuntimeError("Hub instance mismatch")
+    if marker.exists():
+        check_shared_marker(root, value)
+        return value
+
+    if value:
+        # 上游没有格式标记。只读核对队列、版本日志和记忆集合，不能把残缺副本初始化为空库。
+        try:
+            with closing(sqlite3.connect((root / "hub.db").as_uri() + "?mode=ro", uri=True)) as jobs:
+                jobs.execute("SELECT request_id,status,payload FROM hub_writes LIMIT 0")
+            store = root / "store"
+            with closing(sqlite3.connect((store / "versions.db").as_uri() + "?mode=ro", uri=True)) as log:
+                log.execute("SELECT id,scope,epoch,payload,done FROM plans LIMIT 0")
+                if log.execute("SELECT 1 FROM sqlite_master WHERE name='fact_versions'").fetchone():
+                    raise RuntimeError("shared memory marker missing; inventory before import")
+                if not log.execute("SELECT value FROM meta WHERE key='origin'").fetchone():
+                    raise RuntimeError("missing store identity; inventory before import")
+            chroma = store / "chroma/chroma.sqlite3"
+            with closing(sqlite3.connect(chroma.as_uri() + "?mode=ro", uri=True)) as db:
+                if not db.execute("SELECT id FROM collections WHERE name='memories'").fetchone():
+                    raise RuntimeError("missing memory collection; inventory before import")
+        except sqlite3.Error as exc:
+            raise RuntimeError("unrecognized Hub data directory; inventory before import") from exc
+    else:
+        # 调用方已打开的独立存储可以和输入文件共存；服务自己打开时仍拒绝未知库。
+        opened = Path(client.settings.storage_dir).resolve() if client is not None else None
+        allowed = {"hub.lock", "logs", "config.yaml", "cursors.db", "locks", "pending",
+                   "hook-recall", "project-views", "hub.json", DIGEST_AT_NAME}
+        for entry in root.iterdir():
+            if entry.name in allowed or entry == opened:
+                continue
+            if opened and entry.is_file() and entry.suffix == ".jsonl":
+                continue
+            raise RuntimeError("unrecognized Hub data directory; inventory before import")
+        value = expected or str(uuid.uuid4())
+        path.write_text(value + "\n", encoding="utf-8")
+    tmp = marker.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"format": 1, "instance_id": value}), encoding="utf-8")
+    os.replace(tmp, marker)
     return value
 
 
@@ -208,7 +212,7 @@ def last_digest_due(root: Path, *, min_hours: float, now: float | None = None) -
 
 
 def _is_active_head(node: MemoryNode, now: int) -> bool:
-    if not node.is_latest or (node.custom or {}).get("archived"):
+    if not node.is_latest or visibility.use(node) != "normal":
         return False
     if node.valid_until is not None and node.valid_until < now:
         return False
@@ -250,6 +254,7 @@ def project_sessions_and_view(
         )
         if _is_active_head(n, now)
     ]
+    live_procs = list(visibility.available(vector, live_procs, "auto").values())
     live_procs.sort(
         key=lambda n: (n.memory_at or n.gmt_created or 0, n.node_id), reverse=True
     )
@@ -276,7 +281,7 @@ def project_sessions_and_view(
                 n, workspace, session_ids=session_set, boundaries=boundaries
             )
         ]
-        conventions = _select_project_conventions(conventions)
+        conventions = _select_project_conventions(visibility.available(vector, conventions, "auto").values())
 
     if not conventions and not live_procs:
         return sessions, None
@@ -307,62 +312,6 @@ def _select_project_conventions(nodes: list[MemoryNode]) -> list[MemoryNode]:
     profile_take = min(len(profiles), _PROJECT_PROFILE_QUOTA)
     fact_take = min(len(facts), _PROJECT_CONVENTION_LIMIT - profile_take)
     return facts[:fact_take] + profiles[:profile_take]
-
-
-def retired_claims_by_source(
-    nodes: list[MemoryNode], raw_ids: set[str] | None = None
-) -> dict[str, list[str]]:
-    """Superseded or archived wording of a raw dialogue, keyed by L0 id.
-
-    A current head is the live conclusion, including an ``ADD_NEGATE`` head.
-    Only non-latest versions and archived deletes are retired.
-    """
-    retired: dict[str, list[str]] = {}
-    for node in nodes:
-        custom = node.custom or {}
-        if node.is_latest and not custom.get("archived"):
-            continue
-        text = node.content.strip()
-        if not text:
-            continue
-        refs = {
-            str(s)
-            for s in [custom.get("source_node_id"), *(custom.get("source_ids") or [])]
-            if s
-        }
-        if raw_ids is not None:
-            refs &= raw_ids
-        for rid in refs:
-            retired.setdefault(rid, []).append(node.content)
-    return retired
-
-
-class _RetiredClaimsIndex:
-    """Reverse provenance for superseded and archived claims in the Hub scope."""
-
-    def __init__(self) -> None:
-        self._lock = Lock()
-        self._snapshot: tuple[int, dict[str, list[str]]] | None = None
-
-    def get(self, client: MemoryClient, raw_ids: set[str]) -> dict[str, list[str]]:
-        vector = client.factory.vector
-        with self._lock:
-            generation = vector.generation
-            if self._snapshot is None or self._snapshot[0] != generation:
-                where = build_filter(
-                    app_ids=[client.settings.default_app_id],
-                    user_id=HUB_USER_ID,
-                    agent_ids=[""],
-                    statuses=[MemoryStatus.ACTIVE],
-                    layers=[Layer.L1_FACT, Layer.L2_PROFILE],
-                )
-                # Version plans set is_latest=False for both replacement and archive.
-                where["is_latest"] = False
-                nodes = vector.get_many(where, limit=None)
-                record_cache_rebuild(after_write=self._snapshot is not None)
-                self._snapshot = generation, retired_claims_by_source(nodes)
-            _, by_source = self._snapshot
-        return {rid: by_source[rid] for rid in raw_ids if rid in by_source}
 
 
 def _hub_readable(node: MemoryNode, app_id: str) -> bool:
@@ -486,26 +435,28 @@ def create_hub_app(
     when pending System 2 evidence exists and the last successful auto-digest
     was at least ``digest_min_hours`` ago. ``digest_min_hours <= 0`` turns that
     off. The stamp is ``digest-at`` in the Hub root; a failed run does not write it.
-
-    ``sync`` (default: ``hub.json``) replicates this store. Only one store of a
-    replica set digests: the remote Core for ``http`` / ``ssh``, the first device
-    to sync for ``dir`` / ``git``. The others receive its schemas.
     """
     root = hub_root(hub_dir)
-    sync_cfg = sync if sync is not None else load_sync_config(root)
-    lock = HubProcessLock(root / "hub.lock")
-    owns_client = client is None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        lock.acquire()
-        core_client: MemoryClient | None = None
-        queue: HubWriteQueue | None = None
-        syncer: HubSyncer | None = None
-        capture: DshCapture | None = None
-        app.state.syncer = None
-        app.state.recall_history = _RecallHistory()
-        try:
+        with ExitStack() as stack:
+            if getattr(client, "_offline_root", None) == root:
+                # 嵌入式调用方已经持有同一把锁，服务期间不能再把该客户端交给第二个实例。
+                stack.callback(setattr, client, "_offline_root", root)
+                client._offline_root = None
+            else:
+                try:
+                    stack.enter_context(exclusive_file(root / "hub.lock", wait=False))
+                except portalocker.exceptions.AlreadyLocked as exc:
+                    raise RuntimeError(f"another MemHub Core already owns {root}") from exc
+            # 在此校验目录格式，持锁后才可初始化身份。
+            cfg = sync if sync is not None else load_sync_config(root)
+            if client is None:
+                config = settings or hub_settings(root)
+                if Path(config.storage_dir).resolve() != root / "store":
+                    raise RuntimeError("Hub store must be inside the locked directory")
+            app.state.instance_id = _instance_id(root, client)
             resolved_key = load_or_create_runtime_token(root, token=api_key)
             app.state.api_key = resolved_key
             publish_runtime(
@@ -514,12 +465,27 @@ def create_hub_app(
                 pid=os.getpid(),
                 hub_dir=root,
             )
-            core_client = client or MemoryClient(
-                settings=settings or hub_settings(root)
-            )
+            stack.callback(unpublish_runtime, app.state.instance_id, os.getpid(), root)
+            core_client = client
+            if core_client is None:
+                token = _opening_hub_store.set(root / "store")
+                try:
+                    core_client = MemoryClient(settings=config)
+                finally:
+                    _opening_hub_store.reset(token)
+            async with running_core(app, core_client, cfg):
+                yield
+
+    @asynccontextmanager
+    async def running_core(app: FastAPI, core_client: MemoryClient = client, cfg: SyncConfig | None = None):
+        syncer: HubSyncer | None = None
+        queue: HubWriteQueue | None = None
+        capture: DshCapture | None = None
+        app.state.recall_history = _RecallHistory()
+        try:
             app.state.client = core_client
             app.state.project_views = ProjectViewCache()
-            app.state.retired_claims = _RetiredClaimsIndex()
+            app.state.retired_claims = visibility.RetiredClaimsIndex()
 
             async def configure_sync(cfg: SyncConfig | None, backend=None) -> None:
                 """(Re)start replication for ``cfg``; None stops it."""
@@ -538,17 +504,40 @@ def create_hub_app(
                     )
                 app.state.syncer = syncer
 
-            await configure_sync(sync_cfg, sync_backend)
+            await configure_sync(cfg, sync_backend)
             app.state.configure_sync = configure_sync
 
             async def process(payload: dict[str, Any]) -> dict[str, Any]:
+                result = await process_write_job(payload)
+                if syncer is not None:
+                    syncer.kick()
+                return result
+
+            async def process_write_job(payload: dict[str, Any]) -> dict[str, Any]:
+                if payload.get("mode") in ("store_file", "extract_file", "attach"):
+                    return await process_file(core_client, root, payload)
+                if payload.get("mode"):
+                    from memhub.writer.shared import process_write
+                    if payload["mode"] == "auto" and not (payload.get("source") or payload.get("raw_ids")):
+                        locate_unattributed(payload)
+                    return await process_write(core_client, payload)
+                if payload.get("legacy_raw"):
+                    raw = await asyncio.to_thread(core_client.factory.vector.get, payload["legacy_raw"])
+                    if not visibility.visible(raw, "auto"):
+                        return {"skipped": "archived"}
+                    if not payload.get("messages"):
+                        payload["content"] = "" if payload.get("turns") else raw.content
+                        payload["messages"] = [
+                            {"role": role, "content": raw.content[start:end]}
+                            for role, start, end in payload.get("turns", [])
+                        ] or None
                 kwargs = {
                     "content": payload["content"],
                     "messages": payload["messages"],
                     "user_id": HUB_USER_ID,
                     "agent_id": "",
                     "session_id": payload["session_id"],
-                    "memory_at": payload["memory_at"],
+                    "memory_at": payload.get("memory_at"),
                     "request_id": payload["request_id"],
                     "assistant_models": payload.get("assistant_models"),
                 }
@@ -571,9 +560,25 @@ def create_hub_app(
                         workspace_remote=workspace_remote,
                         tool_signals=tool_signals,
                     )
-                if syncer is not None:
-                    syncer.kick()
-                return result.to_dict()
+                response = result.to_dict()
+                if payload["raw_only"] and response.get("memory_id"):
+                    # 旧 SDK 用单个 L0 存格式化对话。保留实际位置，不按正文中可能出现的角色前缀拆句。
+                    refs = {k: v for k, v in payload.items() if k not in ("content", "messages")}
+                    refs["legacy_raw"] = response["memory_id"]
+                    if has_any_tool_message(payload["messages"] or []):
+                        # 工程方法需要原工具轨迹，L0 只保留用户可见对话，无法反推工具参数。
+                        refs.update(content="", messages=payload["messages"])
+                    elif payload["messages"]:
+                        _, turns, _ = _prepare_write_text("", payload["messages"], settings=core_client.settings)
+                        refs["turns"] = []
+                        offset = 0
+                        for turn in turns:
+                            end = offset + len(_format_dialogue([turn]))
+                            start = end - len(turn.content)
+                            refs["turns"].append([turn.role, start, end])
+                            offset = end + 1
+                    response["_payload_refs"] = refs
+                return response
 
             async def digest() -> None:
                 # The queue just drained. The day interval and the pending list
@@ -591,11 +596,20 @@ def create_hub_app(
                         syncer.kick()
 
             auto_digest = core_client.settings.mode == "dual" and digest_min_hours > 0
+
+            async def on_idle() -> None:
+                try:
+                    if auto_digest:
+                        await digest()
+                finally:
+                    # 原归纳失败也不能阻止撤下已失效的专题。
+                    await publish_topics(app, root, recall_payload)
+
             queue = HubWriteQueue(
                 root / "hub.db",
                 process,
                 retry_base_seconds=queue_retry_seconds,
-                on_idle=digest if auto_digest else None,
+                on_idle=on_idle if auto_digest or os.getenv("MEMHUB_WIKI_DIR") else None,
                 idle_seconds=0,
                 job_timeout_seconds=core_client.settings.write_job_timeout_seconds,
             )
@@ -615,21 +629,20 @@ def create_hub_app(
         finally:
             if capture is not None:
                 await capture.close()
-            if syncer is not None:
-                await syncer.close()
             if queue is not None:
                 await queue.close()
-            if owns_client and core_client is not None:
+            if syncer is not None:
+                await syncer.close()
+            if client is None:
                 await core_client.aclose()
-            unpublish_runtime(app.state.instance_id, os.getpid(), root)
-            lock.release()
 
     app = FastAPI(
         title="memhub MemHub Core",
         version=__version__,
         lifespan=lifespan,
     )
-    app.state.instance_id = _instance_id(root)
+    # 冷副本演练沿用同一队列，不发布运行地址。
+    app.state.running_core = running_core
     app.state.api_key = api_key or ""
 
     def verify(
@@ -644,6 +657,13 @@ def create_hub_app(
         supplied = authorization[len(prefix) :].strip()
         if not secrets.compare_digest(supplied, expected):
             raise HTTPException(status_code=403, detail="invalid Hub bearer token")
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request, exc: RequestValidationError):
+        # 默认校验错误会带回未净化的整段输入。
+        return JSONResponse(status_code=422, content={"detail": [
+            {"loc": error["loc"], "type": error["type"]} for error in exc.errors()
+        ]})
 
     @app.exception_handler(IdempotencyConflictError)
     async def idempotency_conflict(_request, exc: IdempotencyConflictError):
@@ -662,6 +682,7 @@ def create_hub_app(
         return {
             "instance_id": app.state.instance_id,
             "sdk_version": __version__,
+            "capabilities": ["shared_memory"],
             "scope": {
                 "app_id": resolved.default_app_id,
                 "user_id": HUB_USER_ID,
@@ -669,74 +690,75 @@ def create_hub_app(
             },
         }
 
+    from memhub.hub.files import install_file_routes, process_file, validate_file_write
+    from memhub.hub.wiki import install_topic_routes, publish_topics
+
+    install_file_routes(app, root, verify)
+
     @app.post("/v1/hub/writes", dependencies=[Depends(verify)])
     async def submit_write(body: HubWriteRequest):
-        if not body.content.strip() and not body.messages:
+        if not body.file_version and not body.content.strip() and not body.messages:
             raise HTTPException(
                 status_code=400,
                 detail="content and messages cannot both be empty",
             )
-        payload = body.model_dump(exclude={"wait"})
-        # Identity of the evidence as the client sent it, so a resend matches the
-        # stored row whatever this Core's sanitizing settings are now.
-        fingerprint = evidence_fingerprint(payload)
-        settings = app.state.client.settings
-        redact = settings.redact_secrets
-
-        def prepare() -> str | None:
-            # Regex sanitizing of a large batch and the workspace's walk up to
-            # ``.git`` are blocking work; keep them off the Core's event loop.
-            if is_excluded_workspace(body.workspace_id, settings.memhub_excluded_projects):
-                return "excluded"
-            if is_private_turn(body.content, body.messages):
-                return "private"
-            payload["content"] = sanitize_text(payload["content"], redact=redact)
-            payload["messages"] = sanitize_messages(payload["messages"], redact=redact)
-            if body.assistant_models:
-                payload["assistant_models"] = list(dict.fromkeys(
-                    clean for model in body.assistant_models
-                    if (clean := sanitize_text(model, redact=redact).strip())
-                )) or None
-            if isinstance(payload.get("tool_signals"), list):
-                cleaned_signals = []
-                for sig in payload["tool_signals"]:
-                    if not isinstance(sig, dict):
-                        continue
-                    item = dict(sig)
-                    for field_name in ("target", "error"):
-                        if isinstance(item.get(field_name), str):
-                            item[field_name] = sanitize_text(
-                                item[field_name], redact=redact
-                            )
-                    cleaned_signals.append(item)
-                payload["tool_signals"] = cleaned_signals or None
-            if payload.get("workspace_id"):
-                payload["workspace_remote"] = git_remote_slug(payload["workspace_id"])
-                payload["workspace_id"] = (
-                    canonical_workspace(payload["workspace_id"]) or None
-                )
-            return None if payload["content"].strip() or payload["messages"] else "private"
-
-        if skipped := await asyncio.to_thread(prepare):
-            return {
-                "request_id": body.request_id,
-                "status": "done",
-                "raw_only": body.raw_only,
-                "attempts": 0,
-                "result": {"skipped": skipped},
-                "error": None,
-            }
-        job = app.state.queue.submit(payload, fingerprint=fingerprint)
+        original = body.model_dump(mode="json", exclude={"wait"}, exclude_unset=True, by_alias=True)
+        fingerprint = evidence_fingerprint(original)
+        queue = app.state.queue
+        client = app.state.client
+        known = queue.lookup(body.request_id, fingerprint)
+        if known is not None:
+            # 同号查回优先，不能按新排除配置或当前版本改判旧请求。
+            payload = {"request_id": body.request_id, "raw_only": body.raw_only}
+        elif body.file_version:
+            payload = {k: v for k, v in original.items() if v is not None}
+            await asyncio.to_thread(validate_file_write, client, payload)
+            # 引句只用于核对原件，回执与队列仅需定位。
+            payload.pop("excerpt", None)
+            payload["raw_only"] = False
+        else:
+            excluded = await asyncio.to_thread(
+                is_excluded_workspace, body.workspace_id, client.settings.memhub_excluded_projects
+            )
+            payload = None if excluded else await asyncio.to_thread(
+                prepare_write, original, redact=client.settings.redact_secrets
+            )
+            if payload is None:
+                outcome = ({"outcome": "skipped", "changes": []} if is_shared(original)
+                           else {"skipped": "excluded" if excluded else "private"})
+                return queue.skip(body.request_id, fingerprint, outcome, raw_only=body.raw_only)
+            if body.workspace_id:
+                payload["workspace_remote"] = await asyncio.to_thread(git_remote_slug, body.workspace_id)
+                payload["workspace_id"] = await asyncio.to_thread(canonical_workspace, body.workspace_id) or None
+            if body.source:
+                from memhub.writer.shared import source_conflict
+                scope = (client.settings.default_app_id, HUB_USER_ID, "")
+                if await asyncio.to_thread(source_conflict, client.factory.vector, scope, payload):
+                    raise HTTPException(409, "source already used with different evidence")
+        job = queue.submit(payload, fingerprint=fingerprint)
         if body.wait:
-            job = await app.state.queue.wait(body.request_id)
+            job = await queue.wait(body.request_id)
+        return await public_receipt(job)
+
+    async def public_receipt(job):
+        result = job["result"]
+        if result and result.get("current"):
+            current = result.pop("current")
+            client = app.state.client
+            node = await asyncio.to_thread(client.factory.vector.get, current["memory_id"])
+            if (node and _hub_readable(node, client.settings.default_app_id)
+                    and await asyncio.to_thread(visibility.available, client.factory.vector, [node], "auto")):
+                result["current"] = {"memory_id": node.node_id, "content": node.content[:240],
+                                     "use": visibility.use(node)}
         return job
 
     @app.get("/v1/hub/writes/{request_id}", dependencies=[Depends(verify)])
     async def write_status(request_id: str):
         try:
-            return app.state.queue.get(request_id)
+            job = app.state.queue.get(request_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Hub write not found") from exc
+        return await public_receipt(job)
 
     @app.post("/v1/hub/extract", dependencies=[Depends(verify)])
     async def extract_raw():
@@ -766,11 +788,14 @@ def create_hub_app(
         return warnings
 
     @app.get("/v1/hub/conversations/{source_id}", dependencies=[Depends(verify)])
-    async def get_conversation(source_id: str, context_turns: int = 1):
+    async def get_conversation(source_id: str, context_turns: int = 1, purpose: visibility.Purpose = "auto",
+                               start: int | None = None, end: int | None = None):
         """Progressive disclosure: fetch an L0_RAW dialogue by full ID or short prefix
         (such as the 8-char ``(来源: L0 37c85fe9)`` tag), plus surrounding turns in
         the same session."""
         needle = source_id.strip()
+        if (start is None) != (end is None):
+            raise HTTPException(422, "source span requires both start and end")
         if not needle:
             raise HTTPException(status_code=400, detail="source_id cannot be empty")
         core_client: MemoryClient = app.state.client
@@ -782,7 +807,7 @@ def create_hub_app(
         if anchor is not None and (
             anchor.layer != Layer.L0_RAW
             or anchor.app_id != core_client.settings.default_app_id
-            or anchor.user_id != HUB_USER_ID
+            or anchor.user_id != HUB_USER_ID or anchor.agent_id != ""
         ):
             anchor = None
         if anchor is None:
@@ -804,10 +829,9 @@ def create_hub_app(
                 raise HTTPException(
                     status_code=404, detail=f"L0 conversation {needle!r} not found"
                 )
-            anchor = max(
-                matches,
-                key=lambda n: (n.memory_at or n.gmt_created or 0, n.node_id),
-            )
+            if len(matches) != 1:
+                raise HTTPException(409, "ambiguous source prefix")
+            anchor = matches[0]
 
         span = max(0, min(context_turns, 20))
         if span > 0 and anchor.session_id:
@@ -823,7 +847,7 @@ def create_hub_app(
                 ),
                 None,
             )
-            peers = [p for p in peers if p.is_latest or p.node_id == anchor.node_id]
+            peers = [p for p in peers if visibility.visible(p, "auto") or p.node_id == anchor.node_id]
             selected = sorted(
                 peers,
                 key=lambda n: (n.memory_at or n.gmt_created or 0, n.node_id),
@@ -840,32 +864,33 @@ def create_hub_app(
             # canonical_workspace walks the filesystem; one walk per workspace.
             canon: dict[str, str] = {}
             out = []
+            retired = app.state.retired_claims.get(core_client, selected)
             for n in selected:
+                is_anchor = n.node_id == anchor.node_id
+                mode = purpose if is_anchor else "auto"
                 raw_ws = str((n.custom or {}).get("workspace_id") or "")
                 if raw_ws not in canon:
                     canon[raw_ws] = canonical_workspace(raw_ws)
-                out.append(
-                    {
-                        "memory_id": n.node_id,
-                        "source_id": n.node_id[:8],
-                        "session_id": n.session_id,
-                        "content": n.content,
-                        "memory_at": n.memory_at or n.gmt_created,
-                        "workspace_id": canon[raw_ws],
-                        "is_anchor": n.node_id == anchor.node_id,
-                    }
-                )
+                for row in visibility.fragments(vector, n, mode, start if is_anchor else None,
+                                                end if is_anchor else None, retired=retired.get(n.node_id)):
+                    out.append(dict(row, is_anchor=is_anchor, workspace_id=canon[raw_ws]))
             return out
 
+        conversations = await asyncio.to_thread(rows)
+        if not any(row["is_anchor"] for row in conversations):
+            raise HTTPException(404, "source not found")
         return {
-            "source_id": anchor.node_id[:8],
+            "source_id": anchor.node_id if needle == anchor.node_id else anchor.node_id[:8],
             "memory_id": anchor.node_id,
             "session_id": anchor.session_id,
-            "conversations": await asyncio.to_thread(rows),
+            "conversations": conversations,
         }
 
     @app.post("/v1/hub/recall", dependencies=[Depends(verify)])
     async def recall(body: HubRecallRequest):
+        body.query = sanitize_text(body.query, redact=app.state.client.settings.redact_secrets)
+        if not body.query.strip() and max(body.limit, body.procedure_limit, body.raw_limit) > 0:
+            raise HTTPException(422, "empty query")
         if await asyncio.to_thread(
             is_excluded_workspace, body.workspace, app.state.client.settings.memhub_excluded_projects,
         ):
@@ -873,15 +898,18 @@ def create_hub_app(
         if max(body.limit, body.procedure_limit, body.raw_limit) <= 0:
             return await recall_payload(body)
         started = time.perf_counter()
-        with capture_recall_timing() as timing:
-            out = await recall_payload(body)
+        token = hub_query.set({})
+        try:
+            with capture_recall_timing() as timing:
+                out = await recall_payload(body)
+        finally:
+            hub_query.reset(token)
         app.state.recall_history.record(time.perf_counter() - started, timing)
         return out
 
     async def recall_payload(body: HubRecallRequest) -> dict[str, Any]:
         core_client: MemoryClient = app.state.client
         if app.state.syncer is not None:
-            # Answer from the local store now; newer memories arrive for the next one.
             app.state.syncer.pull_if_stale()
         memories = SearchMemories()
         conversations = SearchMemories()
@@ -905,6 +933,7 @@ def create_hub_app(
                     user_id=HUB_USER_ID,
                     agent_ids=[""],
                     limit=search_limit,
+                    as_of=int(now),
                     procedure_limit=body.procedure_limit,
                     procedure_min_score=HUB_RECALL_MIN_SCORE,
                     profile_limit=0 if scope else HUB_RECALL_PROFILE_LIMIT,
@@ -914,7 +943,7 @@ def create_hub_app(
                 )
             ).memories
             if not body.include_stale_intentions:
-                memories.normal = _drop_stale_intentions(memories.normal, now)[: body.limit]
+                memories.normal = lookup.fresh(core_client.factory.vector, memories.normal, now, _is_stale_intention)
                 memories.proactive = _drop_stale_intentions(memories.proactive, now)
             if scope:
                 # The profile holds for every project. Another project's fact comes
@@ -927,6 +956,7 @@ def create_hub_app(
                         user_id=HUB_USER_ID,
                         agent_ids=[""],
                         limit=search_limit,
+                        as_of=int(now),
                         procedure_limit=0,
                         profile_limit=HUB_RECALL_PROFILE_LIMIT,
                         min_score=HUB_RECALL_MIN_SCORE,
@@ -937,7 +967,7 @@ def create_hub_app(
                 wider_normal = (
                     wider.normal
                     if body.include_stale_intentions
-                    else _drop_stale_intentions(wider.normal, now)
+                    else lookup.fresh(core_client.factory.vector, wider.normal, now, _is_stale_intention)
                 )
                 best = max((item.score for item in memories.normal), default=0.0)
                 seen = {item.memory_id for item in memories.normal}
@@ -950,7 +980,7 @@ def create_hub_app(
                     ],
                     key=lambda item: item.score,
                     reverse=True,
-                )[: body.limit]
+                )
         if body.raw_limit > 0:
             conversations = (
                 await core_client.search_conversation(
@@ -961,28 +991,18 @@ def create_hub_app(
                     session_ids=scope,
                 )
             ).memories
-        conv_dicts = [item.to_dict() for item in conversations.normal]
-        if conv_dicts:
-            raw_ids = {c["memory_id"] for c in conv_dicts if c.get("memory_id")}
-            if raw_ids:
-                retired_by_raw = await asyncio.to_thread(
-                    app.state.retired_claims.get, core_client, raw_ids
-                )
-                for c in conv_dicts:
-                    claims = retired_by_raw.get(c.get("memory_id", ""))
-                    if claims:
-                        c["retired_claims"] = claims
-
-        out: dict[str, Any] = {
-            "memories": memories.to_dict(),
-            "conversations": conv_dicts,
+        out = await asyncio.to_thread(
+            lookup.result, core_client, body, memories.to_dict(), conversations.normal,
+            scope, app.state.retired_claims,
+        )
+        out.update({
             "inject_policy": {
                 "max_chars": core_client.settings.hub_inject_max_chars,
                 "max_lines": core_client.settings.hub_inject_max_lines,
                 "procedure_full_score": core_client.settings.hub_procedure_full_score,
                 "inline_project_view": core_client.settings.hub_inline_project_view,
             },
-        }
+        })
         if project_view is not None:
             out["project_view"] = project_view
         warnings = health_warnings()
@@ -990,9 +1010,7 @@ def create_hub_app(
             out["warnings"] = warnings
         return out
 
-    def embed_identity() -> dict[str, Any]:
-        resolved = app.state.client.settings
-        return {"model": resolved.embed_model, "dim": resolved.embed_dim}
+    install_topic_routes(app, root, verify, recall_payload)
 
     @app.get("/ui", response_class=HTMLResponse)
     async def ui():
@@ -1000,8 +1018,8 @@ def create_hub_app(
         return UI_PAGE.read_text(encoding="utf-8")
 
     @app.get("/v1/hub/memories", dependencies=[Depends(verify)])
-    async def list_memories():
-        """Every version in the Hub scope, newest first, with project and host."""
+    async def list_memories(purpose: Literal["auto", "history"] = "history"):
+        """管理列表默认返回所有版本，调用方可显式只查自动可用条目。"""
         core_client: MemoryClient = app.state.client
         nodes = await asyncio.to_thread(
             core_client.factory.vector.get_many,
@@ -1013,20 +1031,18 @@ def create_hub_app(
             ),
             None,
         )
-        return {"memories": browse_rows(nodes)}
+        def rows():
+            if purpose == "history":
+                return browse_rows(nodes)
+            result = visibility.current_nodes(core_client, nodes, app.state.retired_claims)
+            return browse_rows(result)
 
-    def changed(result) -> dict[str, Any]:
-        if not result.success:
-            detail = {404: "memory not found", 409: "memory is not the current version"}
-            raise HTTPException(
-                status_code=result.error_code, detail=detail[result.error_code]
-            )
-        if app.state.syncer is not None:
-            app.state.syncer.kick()
-        return result.to_dict()
+        return {"memories": await asyncio.to_thread(rows)}
 
     @app.get("/v1/hub/memories/{memory_id}", dependencies=[Depends(verify)])
-    async def get_memory(memory_id: str):
+    async def get_memory(memory_id: str, view: Literal["exact", "current", "history"] = "exact",
+                         purpose: visibility.Purpose = "auto", limit: int = Query(20, ge=1),
+                         cursor: str | None = None):
         """Fetch one memory by full ID or unique >=8-char prefix (progressive disclosure)."""
         needle = memory_id.strip()
         if not needle:
@@ -1065,10 +1081,27 @@ def create_hub_app(
                     status_code=404, detail=f"memory {needle!r} not found"
                 )
 
-        item = Reader.memory_node_to_item(node).to_dict()
-        if (node.custom or {}).get("archived"):
-            item["archived"] = True
-        return item
+        return await asyncio.to_thread(visibility.detail, vector, node, view, purpose, limit, cursor)
+
+    async def legacy_edit(memory_id, replacement=None):
+        client = app.state.client
+        target = await asyncio.to_thread(client.factory.vector.get, memory_id)
+        if (not target or target.status != MemoryStatus.ACTIVE or
+                (target.app_id, target.user_id, target.agent_id) != (client.settings.default_app_id, HUB_USER_ID, "")
+                or (target.layer == Layer.L0_RAW and replacement is not None)):
+            raise HTTPException(404, "memory not found")
+        from memhub.writer.shared import edit_request
+
+        payload = edit_request(memory_id, replacement)
+        app.state.queue.submit(payload)
+        job = await app.state.queue.wait(payload["request_id"])
+        if job["status"] == "failed":
+            raise HTTPException(503, "memory operation failed")
+        if job["result"]["outcome"] == "conflict":
+            raise HTTPException(409, "memory is not the current version")
+        if replacement is None:
+            return {"success": True}
+        return {"success": True, "memory_id": job["result"]["changes"][0]["memory_id"]}
 
     @app.put("/v1/hub/memories/{memory_id}", dependencies=[Depends(verify)])
     async def edit_memory(memory_id: str, body: HubMemoryEdit):
@@ -1080,12 +1113,16 @@ def create_hub_app(
             raise HTTPException(
                 status_code=400, detail="content is empty after removing <private>"
             )
-        return changed(await app.state.client.update(memory_id, content))
+        return await legacy_edit(memory_id, content)
 
     @app.delete("/v1/hub/memories/{memory_id}", dependencies=[Depends(verify)])
     async def delete_memory(memory_id: str):
         """Retire the current version; it stays in the history."""
-        return changed(await app.state.client.delete(memory_id))
+        return await legacy_edit(memory_id)
+
+    def embed_identity() -> dict[str, Any]:
+        resolved = app.state.client.settings
+        return {"model": resolved.embed_model, "dim": resolved.embed_dim}
 
     @app.get("/v1/hub/log/heads", dependencies=[Depends(verify)])
     async def log_heads():

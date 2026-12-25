@@ -64,6 +64,10 @@ Project rules set in Cursor don't carry over to Claude Code or Codex. When your 
 
 ### 1. Connect your local AI tools
 
+**Using this checkout**  Follow the [source installation instructions](docs/memhub-server.md#首次启动) first. On Windows run `memhub.exe serve` from the project environment. The package commands below install the upstream release.
+
+Local tools share the local Hub. For multiple computers, sync basic memories as described below or [connect clients to one Hub](docs/memhub-server.md#多客户端连接) to share original files and the full archive. Prompt hooks recall automatically. Configure Hub MCP alone for on-demand queries.
+
 ```bash
 pip install "memhub[all]"
 
