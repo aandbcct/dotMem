@@ -285,7 +285,7 @@ def build_hub_mcp(
             if not payload:
                 return {"ok": False, "error": "无法核实当前指令或目标，请本人确认。"}
         elif locator:
-            payload = await resolve_prompt(hub_dir, locator, mode, sanitize_text(quote, redact=True), target, content)
+            payload = await resolve_prompt(hub_dir, locator, mode, sanitize_text(quote, redact=hub_settings(hub_dir).redact_secrets), target, content)
             if payload is None:
                 return {"ok": False, "error": "无法核实本轮原句或所见完整版本，请本人确认。"}
         else:
@@ -321,7 +321,7 @@ def build_hub_mcp(
     async def memory_add(ctx: Context, content: str, workspace: str | None = None, locator: str = "") -> dict:
         if await excluded(workspace, ctx):
             return {"ok": False, "skipped": "excluded"}
-        content = sanitize_text(content, redact=True)
+        content = sanitize_text(content, redact=hub_settings(hub_dir).redact_secrets)
         if not content.strip():
             return {"ok": False, "skipped": "private"}
         if resolve_write is None and not locator:
@@ -424,7 +424,7 @@ def build_hub_mcp(
             return {"ok": False, "skipped": "excluded"}
         limit = cap(limit, LIST_MAX_ROWS)
         async with core() as hub:
-            rows = await _call(hub.list_memories())
+            rows = await _call(getattr(hub, "list_current_memories", hub.list_memories)())
         if not isinstance(rows, list):
             return rows
         return {
@@ -447,7 +447,7 @@ def build_hub_mcp(
             return {"ok": False, "skipped": "excluded"}
         if action not in ("correct", "quiet", "resume", "outdated", "archive"):
             return {"ok": False, "error": "无效的维护动作。"}
-        content = sanitize_text(content, redact=True)
+        content = sanitize_text(content, redact=hub_settings(hub_dir).redact_secrets)
         if action == "correct" and not content.strip():
             return {"ok": False, "error": "更正内容不能为空。"}
         # 只在没有来源核验信息时接受原参数。核验失败不得降级重试。

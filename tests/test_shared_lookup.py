@@ -256,7 +256,7 @@ async def test_recall_keeps_full_rows_before_prompt_budget(lookup, fake_embed, t
 
 
 @pytest.mark.parametrize("use", ["quiet", "archived", "outdated", "superseded"])
-async def test_legacy_source_returns_only_located_current_text(lookup, fake_embed, use):
+async def test_legacy_source_marks_past_and_hides_restricted_claims(lookup, fake_embed, use):
     client, http = lookup
     params = dict(app_id=client.settings.default_app_id, user_id="default", agent_id="", session_id="s",
                   embedding=fake_embed.embed_sync("设备采购"))
@@ -272,6 +272,16 @@ async def test_legacy_source_returns_only_located_current_text(lookup, fake_embe
         client.factory.vector.index_upstream()
     result = await ask(http, "设备采购", limit=0, raw_limit=1, procedure_limit=0)
     row, = result["conversations"]
+    if use in ("outdated", "superseded"):
+        assert row["content"] == content and row["retired_claims"] == [hidden]
+        path = f"conversations/{raw.node_id}?context_turns=0"
+        for purpose in ("auto", "explicit", "history"):
+            anchor, = (await http.get(f"{path}&purpose={purpose}")).json()["conversations"]
+            assert anchor["content"] == content and anchor["retired_claims"] == [hidden]
+        start = content.index(kept)
+        snippet, = (await http.get(f"{path}&start={start}&end={start+len(kept)}")).json()["conversations"]
+        assert snippet["content"] == kept and "retired_claims" not in snippet
+        return
     assert row["content"].strip() == kept and content[slice(*row["span"])] == row["content"]
     assert "2500ms" not in json.dumps(result)
     path = f"conversations/{raw.node_id}?context_turns=0"

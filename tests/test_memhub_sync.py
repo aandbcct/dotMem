@@ -986,9 +986,9 @@ async def test_shared_fact_replication(tmp_path, fake_embed, fake_llm, fake_jev,
         with pytest.raises(httpx.HTTPStatusError) as original:
             await b.file(version)
         assert original.value.response.status_code == 404
-        with pytest.raises(httpx.HTTPStatusError) as hidden:
-            await b.get_conversation(ref, context_turns=0)
-        assert hidden.value.response.status_code == 404
+        original_row, = (await b.get_conversation(ref, context_turns=0))["conversations"]
+        assert original_row["content"] == text and original_row["retired_claims"] == [text]
+        assert original_row["span"] == [0, len(text)]
         history = await b.get_memory(second, view="history", purpose="history")
         assert {r["memory_id"] for r in history["items"]} == {first, second}
         await b.write(content="不主动提", mode="quiet", target=second, expected_use="normal",
@@ -999,9 +999,15 @@ async def test_shared_fact_replication(tmp_path, fake_embed, fake_llm, fake_jev,
         with pytest.raises(httpx.HTTPStatusError) as denied:
             await a.get_memory(second)
         assert denied.value.response.status_code == 404
+        with pytest.raises(httpx.HTTPStatusError) as restricted:
+            await a.get_conversation(ref, context_turns=0)
+        assert restricted.value.response.status_code == 404
         await a.write(content="归档", mode="archive", target=second, expected_use="quiet",
                       request_id="archive", source={**source, "message": "a"}, wait=True)
         await a.sync()
         await b.sync()
         assert (await b.get_memory(first, view="current"))["state"] == "no_current"
         assert (await b.get_memory(second, purpose="history"))["use"] == "archived"
+        with pytest.raises(httpx.HTTPStatusError) as hidden:
+            await b.get_conversation(ref, context_turns=0)
+        assert hidden.value.response.status_code == 404

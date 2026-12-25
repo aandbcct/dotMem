@@ -214,18 +214,18 @@ class HubWriteRequest(BaseModel):
         return self
 
 
-def _clean(value):
+def _clean(value, redact=True):
     """清理上下文、模型和旧工具消息内的文本，保留结构和原有字段。"""
     if isinstance(value, str):
-        return sanitize_spans(value, [])[0]
+        return sanitize_spans(value, [], redact=redact)[0]
     if isinstance(value, dict):
-        return {_clean(k): _clean(v) for k, v in value.items()}
+        return {_clean(k, redact): _clean(v, redact) for k, v in value.items()}
     if isinstance(value, list):
-        return [_clean(item) for item in value]
+        return [_clean(item, redact) for item in value]
     return value
 
 
-def prepare_write(payload: dict) -> dict | None:
+def prepare_write(payload: dict, *, redact: bool = True) -> dict | None:
     """接收已校验的请求，返回可直接入队的副本。工作区过滤和规范化由路由执行。"""
     content = payload.get("content", "")
     messages = payload.get("messages")
@@ -237,7 +237,7 @@ def prepare_write(payload: dict) -> dict | None:
     if is_shared(payload):
         result["mode"] = payload.get("mode") or "auto"
     if content:
-        content, (span,) = sanitize_spans(content, [payload.get("span")])
+        content, (span,) = sanitize_spans(content, [payload.get("span")], redact=redact)
         if span is not None:
             if not content[span[0]:span[1]].strip():
                 return None
@@ -248,7 +248,7 @@ def prepare_write(payload: dict) -> dict | None:
         for message in messages:
             refs = message.get("references") or []
             denied = message.get("denied_spans") or []
-            text, spans = sanitize_spans(message["content"], denied or [ref.get("span") for ref in refs])
+            text, spans = sanitize_spans(message["content"], denied or [ref.get("span") for ref in refs], redact=redact)
             if not text.strip():
                 continue
             item = {k: v for k, v in message.items() if k not in ("references", "denied_spans") and v is not None}
@@ -268,7 +268,7 @@ def prepare_write(payload: dict) -> dict | None:
             cleaned.append(item)
         messages = cleaned
     elif messages:
-        messages = _clean(strip_image_payloads(messages))
+        messages = _clean(strip_image_payloads(messages), redact)
         messages = [m for m in messages if m.get("content") or m.get("tool_calls")]
     if not content.strip() and not messages:
         return None
@@ -283,7 +283,7 @@ def prepare_write(payload: dict) -> dict | None:
         result.update(before=payload["before"], after=payload["after"])
     for field in ("replacement", "context", "tool_signals", "tool_files", "before", "after"):
         if field in result:
-            result[field] = _clean(payload[field])
+            result[field] = _clean(payload[field], redact if field in ("replacement", "context") else True)
     if "replacement" in result and not result["replacement"].strip():
         return None
     if payload.get("assistant_models"):

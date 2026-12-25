@@ -167,7 +167,11 @@ $env:MEMHUB_HUB_DIR = Join-Path $HOME 'personal-hub'
 
 ## 多客户端连接
 
-一份档案由一个 `memhub serve` 进程独占。远端设备只需客户端，服务不可达时不会自动切换到本机库。不要给独立 SDK、`memhub add`、`memhub-mcp`、`serve-api` 或另一个 Hub 挂同一目录。
+Hub 是 dotMem 自带的服务入口，负责接收客户端请求、管理队列、采集和同步。服务运行时独占档案，其他工具通过接口接入。远端设备只需客户端，服务不可达时不会自动切换到本机库。
+
+**停服后用 Python 直接管理同一份档案**　先确认 Hub 已退出。将 SDK 的 `storage_dir` 指向该档案根目录下已有的 `store`，沿用原模型配置、应用和用户，默认个人用户为 `default`。根目录的 `shared-memory.json` 标识目录格式与实例，实际互斥由 `hub.lock` 负责。使用结束务必在 `finally` 中调用 `await client.aclose()`，再启动 Hub。停服不等于断网，提炼和向量化仍会使用 SDK 配置的模型。
+
+普通查询遵守停用和归档限制。本人维护时可用 `get`、`list(user_id="default", include_history=True)` 或 `search_conversation` 追溯存档。更正保留事实身份和适用的项目关联，不沿用旧证据。删除和确认后的批量删除均为归档，后者按应用、用户和 Agent 分组提交。直接写库不经过 HTTP 队列，不触发实时同步和专题发布。独立 SDK 库的原有用法不变。
 
 `connect http` 只交换变更日志。下面的环境变量让普通客户端把读写请求直接发到远端。两者可同时使用，`connect`、`disconnect`、`sync`、`relay` 始终操作本机 Hub。
 
@@ -178,7 +182,10 @@ MEMHUB_HUB_URL=https://hub.example.org
 MEMHUB_HUB_API_KEY=<同一服务的 runtime-token>
 MEMHUB_HUB_INSTANCE_ID=<同一服务的 instance-id>
 MEMHUB_DEFAULT_APP_ID=default
+MEMHUB_REDACT_SECRETS=true
 ```
+
+采集端设置 `MEMHUB_REDACT_SECRETS=true`，可在 Hook 暂存和发送前清理可识别的凭据。
 
 前三项缺一即拒绝。地址不带 `/v1/hub`。默认个人分区为 app_id 和 user_id 均为 default、agent_id 为空。首次连接用 Bearer 查询 `GET /v1/hub/identity`，确认实例、分区及 `capabilities` 中的 `shared_memory`。不要将服务端预置实例号单独带入本机客户端终端。每个客户端在自己机器上保留独立扫描游标。远端地址失联或身份不符先修复连接，不向新实例重投旧任务。
 
@@ -204,7 +211,10 @@ MEMHUB_HUB_DIR=/data
 MEMHUB_HUB_INSTANCE_ID=<此实例唯一 UUID>
 MEMHUB_HUB_SERVER_API_KEY=<此实例的高强度随机令牌>
 MEMHUB_DEFAULT_APP_ID=default
+MEMHUB_REDACT_SECRETS=true
 ```
+
+个人部署示例也在服务端开启了凭据脱敏。上游默认关闭，关闭时输入的密钥可能随正文进入队列和模型。两种设置都会清理 `<private>` 标记的内容和内嵌图片。
 
 同一私有网络中的客户端以 `http://dotmem-hub:8765` 连接，使用上述实例号以及与服务端固定令牌相同的客户端密钥。模型服务也须在可达的网络内。默认入口为 `memhub serve --host 0.0.0.0 --port 8765 --mode system1`。全接口监听要求固定密钥，容器内运行记录仍指回环地址。无需映射公网端口。使用外接模式时只提供已有实例的客户端配置，省略 Hub 创建步骤。
 
@@ -234,3 +244,9 @@ MEMHUB_DEFAULT_APP_ID=default
 Windows 换用 `.venv\Scripts\python.exe` 和本机隔离路径，确保清单按 UTF-8 保存。只导入已获授权的本地 Git 材料时，将盘点命令的 `--root /lab/cold` 换成 `--repo /lab/repo --commit "$FULL_COMMIT" --path docs/example.md`。提交号须完整，每个获准普通文件单列一个 `--path`。与冷副本一起演练时两组参数可并用。不要扫描默认分支或未提交内容。
 
 两次核验分别使用各自清单。检查回执、版本、证据和原件，保留待复核项。任一步失败立即停止，保留原件和原目录；恢复只能写入新目录，不能覆盖源或把演练视作已切换。
+
+## 管理历史和追溯原话
+
+管理用 `GET /v1/hub/memories` 默认列出全部版本，含被更正和归档的记录。给 Agent 列出当前可用内容时传 `?purpose=auto`。普通召回只使用当前有效的事实。
+
+查询原话时，`/v1/hub/recall` 和 `/v1/hub/conversations/{source_id}` 可在原文旁返回 `retired_claims`。例如原话说“因为北楼漏水，摄影展改到东楼”，后续改为南楼。原文保留，标注“摄影展在东楼”已失效。这能解释当时为何离开北楼，不能证明后来为何改到南楼。停用、归档的内容仍受原有用途限制。

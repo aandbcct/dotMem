@@ -358,7 +358,7 @@ def sanitize_messages(
     return sanitized
 
 
-def sanitize_spans(text: str, spans: list) -> tuple[str, list]:
+def sanitize_spans(text: str, spans: list, *, redact: bool = True) -> tuple[str, list]:
     """按实际替换位置移动每个端点，不能用净化后搜索定位重复原句。"""
     from memhub.client import _INJECTION_BLOCK_RE
 
@@ -405,6 +405,8 @@ def sanitize_spans(text: str, spans: list) -> tuple[str, list]:
             if span and span != [0, len(text)]:
                 span[:] = [0, 0]
         replace([(0, len(text), stripped)])
+    if not redact:
+        return text, mapped
     if not any(mapped):
         return redact_secrets(text), mapped
     for name, pattern in BUILTIN_SECRET_PATTERNS:

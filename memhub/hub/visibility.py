@@ -3,8 +3,12 @@ from __future__ import annotations
 
 import re
 import time
+from dataclasses import replace
+from threading import Lock
 from typing import Literal
 
+from memhub.isolation import build_filter
+from memhub.retrieval.telemetry import record_cache_rebuild
 from memhub.retrieval.hybrid_engine import _compact_span, _valid_at
 from memhub.retrieval.reader import Reader
 from memhub.types import Layer, MemoryNode, MemoryStatus
@@ -190,6 +194,89 @@ def detail(vector, node, view, purpose, limit, cursor):
             "next_cursor": versions[limit - 1].node_id if len(versions) > limit else None}
 
 
+def _source_ids_for_claim(node: MemoryNode) -> set[str]:
+    custom = node.custom or {}
+    ids = custom.get("raw_source_ids", custom.get("source_ids")) or []
+    return {str(s) for s in [custom.get("source_node_id"), *ids] if s}
+
+
+def _retired_index(
+    nodes: list[MemoryNode], raw_ids: set[str] | None = None
+) -> dict[str, dict[str, MemoryNode]]:
+    """按旧原话来源索引失效及停用措辞，保留状态以区分历史与受限内容。"""
+    retired: dict[str, dict[str, MemoryNode]] = {}
+    for node in nodes:
+        if node.is_latest and use(node) == "normal":
+            continue
+        refs = _source_ids_for_claim(node)
+        if raw_ids is not None:
+            refs &= raw_ids
+        for rid in refs:
+            retired.setdefault(rid, {})[node.node_id] = node
+    return retired
+
+
+def retired_claims_by_source(
+    nodes: list[MemoryNode], raw_ids: set[str] | None = None
+) -> dict[str, list[str]]:
+    index = _retired_index([node for node in nodes if node.content.strip()], raw_ids)
+    return {rid: [n.content for n in claims.values()] for rid, claims in index.items()}
+
+
+class RetiredClaimsIndex:
+    """Reverse provenance for superseded and archived claims in the Hub scope."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._snapshot: tuple[int, dict[str, dict[str, MemoryNode]]] | None = None
+
+    def get(self, client, raws) -> dict[str, dict[str, MemoryNode]]:
+        # 新原话有证据区间，旧原话沿用反向来源索引。
+        raw_ids = {n.node_id for n in raws if n.layer == Layer.L0_RAW and not (n.custom or {}).get("source")}
+        if not raw_ids:
+            return {}
+        vector = client.factory.vector
+        with self._lock:
+            generation = vector.generation
+            if self._snapshot is None or self._snapshot[0] != generation:
+                where = build_filter(
+                    app_ids=[client.settings.default_app_id],
+                    user_id="default",
+                    agent_ids=[""],
+                    statuses=[MemoryStatus.ACTIVE],
+                    layers=[Layer.L1_FACT, Layer.L2_PROFILE],
+                )
+                where["$or"] = [{"is_latest": False}, {"quiet": True}, {"outdated": True}, {"archived": True}]
+                nodes = vector.get_metadata_nodes(where)
+                record_cache_rebuild(after_write=self._snapshot is not None)
+                self._snapshot = generation, _retired_index(nodes)
+            _, by_source = self._snapshot
+            # 旧库没有句内位置。仅在实际命中该来源时按需补齐失效措辞，不读向量。
+            selected = {rid: by_source[rid] for rid in raw_ids if rid in by_source}
+            missing = {mid for claims in selected.values() for mid, n in claims.items() if not n.content}
+            if missing:
+                for node in vector.get_many({"node_id": {"$in": list(missing)}}, limit=None):
+                    for rid in _source_ids_for_claim(node):
+                        if rid in by_source and node.node_id in by_source[rid]:
+                            by_source[rid][node.node_id] = node
+            return selected
+
+
+def current_nodes(client, nodes, index):
+    """共用管理列表和普通查询的限制，保持原节点与存档正文不变。"""
+    vector = client.factory.vector
+    retired = index.get(client, nodes)
+    result = []
+    for node in available(vector, nodes, "auto").values():
+        if node.layer == Layer.L0_RAW:
+            rows = fragments(vector, node, "auto", retired=retired.get(node.node_id), annotate=False)
+            if not rows:
+                continue
+            node = replace(node, content=" … ".join(row["content"] for row in rows))
+        result.append(node)
+    return result
+
+
 def _legacy_blocks(content, retired):
     """只认完整旧措辞所在的分句。无法定位的改写不能按猜测放行。"""
     claims = {_compact_span(text).strip("，,。！？.!?；;") for text in retired}
@@ -214,7 +301,35 @@ def _legacy_blocks(content, retired):
     return [(0, len(content))] if remaining else blocked
 
 
-def fragments(vector, node, purpose, start=None, end=None, *, batch=None, retired=None):
+def _past_claims(vector, targets, pool=None):
+    """更正只改变结论。若后继被停用或归档，旧出处也不能绕过限制。"""
+    now = int(time.time())
+    past = {mid: n for mid, n in targets.items()
+            if n.status == MemoryStatus.ACTIVE and not _dependencies(n)
+            and (not n.is_latest or use(n) == "outdated"
+                 or (n.valid_until is not None and n.valid_until < now))}
+    if not past:
+        return {}
+    related = past.copy()
+    pending = set(past)
+    while pending:
+        ids = {v for mid in pending for v in related[mid].superseded_by} - related.keys()
+        if not ids:
+            break
+        if pool is None:
+            found = {n.node_id: n for n in vector.get_metadata_nodes({"node_id": {"$in": list(ids)}})}
+        else:
+            found = {mid: pool[mid] for mid in ids if mid in pool}
+        related.update(found)
+        pending = set(found)
+    allowed = {mid for mid, n in related.items() if n.status == MemoryStatus.ACTIVE
+               and not any((n.custom or {}).get(k) for k in ("quiet", "archived"))}
+    while blocked := {mid for mid in allowed if not allowed.issuperset(related[mid].superseded_by)}:
+        allowed -= blocked
+    return {mid: n.content for mid, n in past.items() if mid in allowed}
+
+
+def fragments(vector, node, purpose, start=None, end=None, *, batch=None, retired=None, annotate=True):
     """先按固定版的证据区间扣除不可见部分，再切原文，保留原坐标。"""
     if not visible(node, purpose):
         return []
@@ -229,29 +344,37 @@ def fragments(vector, node, purpose, start=None, end=None, *, batch=None, retire
     blocked = []
     if custom.get("maintenance") and purpose != "history" and not (purpose == "explicit" and start is not None):
         blocked.extend(custom.get("instructions", [[0, len(node.content)]]))
-    if purpose != "history":
-        if retired:
-            blocked.extend(_legacy_blocks(node.content, retired.values()))
-        claims = vector.source_claims(node.node_id) if batch is None else batch[0][node.node_id]
-        refs = source.get("references") or []
-        ids = [claim["memory_id"] for claim in [*claims, *refs]]
-        if batch is None:
-            targets = vector.get_by_ids(ids) if ids else {}
-            allowed = available(vector, targets.values(), "auto")
-        else:
-            allowed = batch[1]
-        # 只有本人选中的区间可以放宽，不能靠点开同一条原话解锁邻项。
-        selected = available(vector, targets.values(), purpose) if purpose == "explicit" and start is not None else {}
-        for claim in claims:
-            mid = claim["memory_id"]
-            # 升级时旧库仅登记整段，本条失效措辞已按上面的分句定位处理。
-            if retired and mid in retired and claim["span"] == [0, len(node.content)]:
-                continue
-            if mid not in allowed and not (mid in selected and claim["span"] == [left, right]):
-                blocked.append(claim["span"])
-        for ref in refs:
-            if ref["memory_id"] not in allowed:
-                blocked.append(ref.get("span") or [0, len(node.content)])
+    notes = []
+    claims = vector.source_claims(node.node_id) if batch is None else batch[0][node.node_id]
+    refs = source.get("references") or []
+    ids = {claim["memory_id"] for claim in [*claims, *refs]}
+    if batch is None:
+        targets = vector.get_by_ids(list(ids)) if ids else {}
+        allowed = available(vector, targets.values(), "auto")
+    else:
+        allowed = batch[1]
+        targets = {mid: batch[2][mid] for mid in ids if mid in batch[2]}
+    # 纯正文的 SDK 和当前管理列表无法携带失效标注，仍只展示有效内容。
+    past = _past_claims(vector, {**(retired or {}), **targets}, batch[2] if batch else None) if annotate else {}
+    if retired:
+        restricted = [n.content for mid, n in retired.items() if mid not in past]
+        if restricted and purpose != "history":
+            blocked.extend(_legacy_blocks(node.content, restricted))
+        for mid in retired:
+            if mid in past:
+                notes.append((None, past[mid]))
+    # 只有本人选中的区间可以放宽，不能靠点开同一条原话解锁邻项。
+    selected = available(vector, targets.values(), purpose) if purpose == "explicit" and start is not None else {}
+    for claim in [*claims, *refs]:
+        mid = claim["memory_id"]
+        span = claim.get("span") or [0, len(node.content)]
+        if retired and mid in retired and span == [0, len(node.content)]:
+            continue
+        if mid in past:
+            notes.append((span, past[mid]))
+        elif purpose != "history" and mid not in allowed and not (
+                mid in selected and span == [left, right] and claim in claims):
+            blocked.append(span)
     rows = []
     for begin, stop in sorted(blocked) + [(right, right)]:
         if left < min(begin, right):
@@ -260,5 +383,17 @@ def fragments(vector, node, purpose, start=None, end=None, *, batch=None, retire
                          "session_id": node.session_id, "role": source.get("role", "unknown"),
                          "memory_at": node.memory_at, "span": span, "content": node.content[slice(*span)],
                          **({"actor": source["actor"]} if "actor" in source else {})})
+            # 不通过提示带回其他区间的内容。旧库无坐标时只能随全文或可定位的原句返回。
+            text = rows[-1]["content"]
+            labels = []
+            for pos, label in notes:
+                if pos and not (span[0] <= pos[0] and pos[1] <= span[1]):
+                    label = node.content[max(pos[0], span[0]):min(pos[1], span[1])]
+                elif not pos and text != node.content and label not in text:
+                    continue
+                if label and label not in labels:
+                    labels.append(label)
+            if labels:
+                rows[-1]["retired_claims"] = labels
         left = max(left, stop)
     return rows

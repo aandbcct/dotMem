@@ -727,7 +727,7 @@ def _read_stream(
         if parse is _parse_codex or state.get("claude_code"):
             # 整轮私密仍需要一条边界，但不能在内存对象中留下原文。
             private = role == "user" and "<private" in text.lower()
-            text = _public(text)
+            text = sanitize_spans(text, [], redact=False)[0]
             if not text.strip():
                 text = "<private></private>" if private else ""
         else:
@@ -1511,7 +1511,7 @@ def build_turns(messages: list[Message]) -> tuple[list[Turn], Turn | None]:
             resolved[msg.workspace] = canonical_workspace(msg.workspace) or None
         workspace = resolved[msg.workspace]
         if msg.role == "user" and msg.text:
-            public = sanitize_text(msg.text, redact=True)
+            public = sanitize_text(msg.text)
             if current is None:
                 current = Turn(
                     msg.session_id, public, "", msg.at, msg.start, msg.end,
@@ -1590,7 +1590,7 @@ async def register_prompt(source: str, payload: dict, hub_dir: str | Path | None
     """宿主在工具执行前登记本轮位置。记录可能在钩子返回后才追加。"""
     path = locate_transcript(source, payload)
     session = payload.get("session_id") or payload.get("sessionId")
-    prompt = _public(payload.get("prompt", ""))
+    prompt = sanitize_spans(payload.get("prompt", ""), [], redact=False)[0]
     if not session or not prompt.strip() or not path or not path.is_file() or in_wiki_directory(path):
         return None
     path = path.resolve()
@@ -1603,7 +1603,7 @@ async def register_prompt(source: str, payload: dict, hub_dir: str | Path | None
             position = end
             if current and not current.assistant:
                 msg = current.inputs[-1]
-                if msg.session_id == session and _public(msg.text) == prompt:
+                if msg.session_id == session and msg.text == prompt:
                     if not msg.message_id and msg.start < uncertain:
                         return None
                     position = msg.start
@@ -1640,8 +1640,10 @@ async def resolve_prompt(hub_dir: str | Path | None, locator: str, mode: str, qu
             rules = hub_settings(hub_dir).memhub_excluded_projects
             if any(is_excluded_workspace(ws, rules) for ws in (workspace, msg.workspace) if ws):
                 return None
-            content = msg.text
-            if _digest(content) != digest or content.find(quote) < 0 or content.find(quote) != content.rfind(quote):
+            if _digest(msg.text) != digest:
+                return None
+            content = sanitize_text(msg.text, redact=hub_settings(hub_dir).redact_secrets)
+            if content.find(quote) < 0 or content.find(quote) != content.rfind(quote):
                 return None
             start = content.index(quote)
             body = {
@@ -1670,7 +1672,7 @@ async def _submit_turn(client: HubWriter, turn: Turn, cursors: CursorStore, sour
                        generation: str, path: str, workspace: str | None, raw_only: bool) -> int:
     records = []
     for msg in [*turn.inputs, *([turn.answer] if turn.answer else [])]:
-        text = msg.text
+        text = sanitize_text(msg.text, redact=cursors.redact_secrets)
         if not text:
             continue
         item = {**_origin(msg, generation), "content": text}
@@ -1827,7 +1829,7 @@ async def scan_file(
         # Live capture and a manual DSH scan must replay the same request ID,
         # even if the Core committed the receipt before the cursor advanced.
         async def submit_batch(batch: list[Turn]) -> int:
-            messages_in = sanitize_messages([m for turn in batch for m in turn.messages()], redact=True)
+            messages_in = sanitize_messages([m for turn in batch for m in turn.messages()], redact=cursors.redact_secrets)
             raw_signals = [s for turn in batch for s in turn.signals]
             resolved_signals = (
                 extract_tool_signals(messages_in, extra=raw_signals)

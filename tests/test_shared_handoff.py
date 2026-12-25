@@ -62,17 +62,20 @@ async def test_handoff(hub):
     assert last["next_cursor"] is None and page["truncated"]
     assert {v["memory_id"] for v in page["items"] + last["items"]} == {first, second}
     raw = f"conversations/{sid}?context_turns=0&start=3&end=10"
-    assert (await http.get(raw)).status_code == 404
+    original_row, = (await http.get(raw)).json()["conversations"]
+    assert original_row["content"] == "青禾周五试用。" and original_row["span"] == [3, 10]
+    assert original_row["retired_claims"] == [item["content"]]
     anchor, = (await http.get(raw + "&purpose=history")).json()["conversations"]
     assert anchor["is_anchor"] and anchor["content"] == "青禾周五试用。"
     assert (await http.delete(f"memories/{second}")).status_code == 200
+    assert (await http.get(raw)).status_code == 404
     assert (await http.get(f"memories/{first}?view=current")).json() == {"state": "no_current"}
     assert (await http.get(f"memories/{second}?purpose=explicit")).status_code == 404
     assert (await http.get(f"memories/{second}?purpose=history")).json()["state"] == "archived"
     assert "current" not in (await http.get("writes/" + conflict["request_id"])).json()["result"]
     assert (await http.get("writes/1")).json() == receipt
     assert (await http.put(f"memories/{second}", json={"content": "改周二"})).status_code == 409
-    assert "青禾" not in (await http.get("memories")).text
+    assert "青禾" not in (await http.get("memories?purpose=auto")).text
     assert "青禾" not in (await http.post("recall", json={"query": "试用"})).text
 
 
@@ -140,15 +143,91 @@ async def test_recall_three_groups(hub, fake_embed, monkeypatch):
         assert item["fact_id"] == item["memory_id"] and item["mood"] == "inferred"
         assert item["source_ids"] == item["objects"] == []
 
-async def test_sdk_cannot_reopen_hub(tmp_path, fake_embed, fake_llm, fake_jev):
-    providers = {"embed": fake_embed, "llm": fake_llm, "jev": fake_jev}
-    (tmp_path / "shared-memory.json").write_text('{"format":1,"instance_id":"hub"}')
-    for path in (tmp_path, tmp_path / "store"):
-        with pytest.raises(RuntimeError, match="Hub 独占"):
-            MemoryClient(storage_dir=str(path), **providers)
-    assert not (tmp_path / "store").exists()
-    independent = MemoryClient(storage_dir=str(tmp_path / "sdk"), **providers)
-    await independent.aclose()
+async def test_sdk_and_hub_share_lock_and_correct_offline(tmp_path, fake_embed, fake_llm, fake_jev):
+    from test_shared_relations import project, save
+    from memhub.writer.shared import process_write
+
+    params = dict(storage_dir=str(tmp_path / "store"), mode="system1", embed=fake_embed,
+                  llm=fake_llm, jev=fake_jev)
+    initial = MemoryClient(**params)
+    app = create_hub_app(hub_dir=tmp_path, client=initial, api_key="synthetic")
+    async with app.router.lifespan_context(app):
+        await save(initial, fake_llm, "desc", "青禾是我的个人助理项目。", project(role="subject", identity=True))
+        first = await save(initial, fake_llm, "v", "青禾周五试用。", project())
+        vector = initial.factory.vector
+        original = vector.evidence_for([first])[first][0]["source_id"]
+        project_id = vector.relations(versions=[first])[0]["to"]
+        with pytest.raises(RuntimeError, match="占用"):
+            MemoryClient(**params)
+    await initial.aclose()
+    with pytest.raises(RuntimeError, match="store"):
+        MemoryClient(**dict(params, storage_dir=str(tmp_path)))
+    sdk = MemoryClient(**params)
+    try:
+        second_hub = create_hub_app(hub_dir=tmp_path)
+        with pytest.raises(RuntimeError, match="already owns"):
+            async with second_hub.router.lifespan_context(second_hub):
+                pytest.fail("离线客户端未关闭时不应启动第二个写者")
+        assert (await sdk.get(first)).content == "青禾周五试用。"
+        assert (await sdk.update(original, "伪造原话")).error_code == 409
+        second = (await sdk.update(first, "青禾周日试用。")).memory_id
+        assert second and (await sdk.update(first, "过期更正")).error_code == 409
+        assert (await sdk.get(original)).content == "青禾周五试用。"
+        assert (await sdk.get(second)).content == "青禾周日试用。"
+        assert not sdk.factory.vector.evidence_for([second])[second]
+        assert sdk.factory.vector.relations(versions=[second])[0]["to"] == project_id
+        result = await process_write(sdk, write("q", "别主动提", mode="quiet", target=second,
+                                              expected_use="normal"))
+        assert result["outcome"] == "saved"
+        assert second not in {m.memory_id for m in await sdk.list(user_id="default")}
+        assert second in {m.memory_id for m in await sdk.list(user_id="default", include_history=True)}
+        hits = await sdk.search(query="青禾周日试用。", user_id="default", min_score=0, raw_limit=5)
+        assert "青禾周日试用" not in json.dumps(hits.to_dict(), ensure_ascii=False)
+        assert (await sdk.delete(second)).success
+        assert (await sdk.delete(second)).error_code == 409
+        added = await sdk.add_raw(content="仅保留原话", user_id="default", session_id="local")
+        assert added.success and (await sdk.get(added.memory_id)).content == "仅保留原话"
+    finally:
+        await sdk.aclose()
+    reopened = MemoryClient(**params)
+    app = create_hub_app(hub_dir=tmp_path, client=reopened, api_key="synthetic")
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        base_url="http://hub/v1/hub/", transport=httpx.ASGITransport(app=app),
+        headers={"Authorization": "Bearer synthetic"},
+    ) as http:
+        history = (await http.get(f"memories/{first}?view=history&purpose=history")).json()
+        assert {item["memory_id"] for item in history["items"]} == {first, second}
+        assert (await http.get(f"memories/{first}?view=current")).json()["state"] == "no_current"
+        assert (await http.get(f"conversations/{original}?purpose=history")).json()["conversations"][0]["content"] == "青禾周五试用。"
+    await reopened.aclose()
+
+
+async def test_offline_archive_bulk_keeps_history_and_releases_lock(tmp_path, fake_embed, fake_llm, fake_jev):
+    providers = dict(storage_dir=str(tmp_path / "store"), mode="system1", embed=fake_embed,
+                     llm=fake_llm, jev=fake_jev)
+    core = MemoryClient(**providers)
+    app = create_hub_app(hub_dir=tmp_path, client=core, api_key="synthetic")
+    async with app.router.lifespan_context(app):
+        first = await core.add_raw(content="第一条来源", user_id="default", session_id="a")
+        other = await core.add_raw(content="另一个人", user_id="other", session_id="b")
+    await core.aclose()
+    instance = tmp_path / "instance-id"
+    original = instance.read_text()
+    instance.write_text("wrong")
+    with pytest.raises(RuntimeError, match="instance mismatch"):
+        MemoryClient(**providers)
+    instance.write_text(original)
+    sdk = MemoryClient(**providers)
+    try:
+        with pytest.raises(RuntimeError, match="占用"):
+            MemoryClient(**providers)
+        assert not (await sdk.delete_bulk(user_id="default")).success
+        assert (await sdk.delete_bulk(user_id="default", confirm=True)).deleted == 1
+        assert not (await sdk.get(first.memory_id)).is_latest
+        assert (await sdk.get(other.memory_id)).is_latest
+        assert (await sdk.list(user_id="default", include_history=True))[0].content == "第一条来源"
+    finally:
+        await sdk.aclose()
 
 
 async def test_preset_instance_rotates_token_and_keeps_sync(tmp_path, monkeypatch, fake_embed, fake_llm, fake_jev):

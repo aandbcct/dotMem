@@ -2400,15 +2400,16 @@ async def test_memory_browser_groups_by_project_and_edits_through_versions(
             assert new["procedure"]["solution"] == "Use a session-scoped lock"
             assert new["procedure"]["task"] == candidate["task"]
             assert new["project"] == project
-            # 自动列表不再暴露历史，显式查历史仍能看到原版。
-            assert proc_id not in by_id
+            assert by_id[proc_id]["superseded_by"] == [edited["memory_id"]]
+            assert proc_id not in {r["id"] for r in await remote.list_current_memories()}
             old = await remote.relay("GET", f"/v1/hub/memories/{proc_id}?purpose=history")
             assert old["state"] == "historical"
 
             fact_id = coding_facts[0]["id"]
             await remote.relay("DELETE", f"/v1/hub/memories/{fact_id}")
             rows = (await remote.relay("GET", "/v1/hub/memories"))["memories"]
-            assert not any(r["id"] == fact_id for r in rows)
+            assert next(r for r in rows if r["id"] == fact_id)["deleted"]
+            assert fact_id not in {r["id"] for r in await remote.list_current_memories()}
             gone = await remote.relay("GET", f"/v1/hub/memories/{fact_id}?purpose=history")
             assert gone["state"] == "archived"
             history = (await remote.relay("GET", "/v1/hub/memories?purpose=history"))["memories"]
@@ -2416,7 +2417,7 @@ async def test_memory_browser_groups_by_project_and_edits_through_versions(
             assert versions[fact_id]["deleted"]
             assert versions[proc_id]["superseded_by"] == [edited["memory_id"]]
             await remote.relay("DELETE", f"/v1/hub/memories/{chat_raw}")
-            assert chat_raw not in {r["id"] for r in await remote.list_memories()}
+            assert chat_raw not in {r["id"] for r in await remote.list_current_memories()}
             history = (await remote.relay("GET", "/v1/hub/memories?purpose=history"))["memories"]
             assert next(r for r in history if r["id"] == chat_raw)["deleted"]
 
@@ -4106,12 +4107,16 @@ def test_excluded_workspace_matches_symlink(tmp_path: Path, monkeypatch) -> None
     assert is_excluded_workspace(str(private), "~/project-alias/**/private")
 
 
-async def test_shared_hub_always_redacts_api_key(
+async def test_remembered_api_key_is_actually_stored(
     tmp_path: Path, fake_embed, fake_llm, fake_jev
 ) -> None:
-    """个人 Hub 强制清除凭据，即使 SDK 的可选开关关闭。"""
+    """The product case: the user says "remember my key", so it must reach the store.
+
+    Automatic secret redaction is off by default, and no ``<private>`` tag is
+    involved; turning ``redact_secrets`` on is what masks it.
+    """
     key = "sk-proj-abcdefghijklmnopqrstuvwxyz123456"
-    for enabled in (False, True):
+    for enabled, expect_key in ((False, True), (True, False)):
         hub = tmp_path / f"hub-{enabled}"
         core = _memory_client(hub, fake_embed, fake_llm, fake_jev)
         core.settings.redact_secrets = enabled
@@ -4127,8 +4132,11 @@ async def test_shared_hub_always_redacts_api_key(
                     user_id=HUB_USER_ID, limit=50, include_history=True
                 )
             )
-            assert key not in stored
-            assert "<redacted type='openai_key'/>" in stored
+            if expect_key:
+                assert key in stored, "a key the user asked to remember must be kept"
+            else:
+                assert key not in stored
+                assert "<redacted type='openai_key'/>" in stored
         await core.aclose()
 
 

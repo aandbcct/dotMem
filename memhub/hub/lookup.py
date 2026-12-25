@@ -30,7 +30,8 @@ def _raw(client, body, hits, sessions, retired):
         if not nodes:
             return []
         supports = vector.get_metadata_nodes(_scope(client, [Layer.L1_FACT, Layer.L2_PROFILE, Layer.L3_DERIVED]))
-        batch = vector.claim_sets([n.node_id for n in nodes]), vis.available(vector, supports, "auto")
+        batch = (vector.claim_sets([n.node_id for n in nodes]), vis.available(vector, supports, "auto"),
+                 {n.node_id: n for n in supports})
         claims = retired.get(client, nodes)
         return [replace(n, content=row["content"], tags=[]) for n in nodes
                 for row in vis.fragments(vector, n, "auto", batch=batch, retired=claims.get(n.node_id))]
@@ -203,6 +204,8 @@ def result(client, body, groups, hits, sessions, retired):
                   result["conversations"]]:
         for i, row in enumerate(group):
             text = row.get("snippet", row.get("content", ""))
+            if row.get("retired_claims"):
+                text = "\n".join([text, *row["retired_claims"]])
             if chars is not None:
                 chars -= len(text)
             if lines is not None:

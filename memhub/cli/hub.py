@@ -598,7 +598,7 @@ def _stash_prompt(payload: dict[str, Any], hub_dir: str | None, source: str) -> 
         return
     path = _pending_prompt(hub_dir, source, session_id)
     workspaces = _hook_workspaces(payload)
-    prompt = sanitize_text(payload.get("prompt", ""), redact=True).strip()
+    prompt = sanitize_text(payload.get("prompt", ""), redact=hub_settings(hub_dir).redact_secrets).strip()
     if not prompt or _excluded_at_cwd(hub_dir, *workspaces):
         path.unlink(missing_ok=True)
         return
@@ -625,11 +625,12 @@ def _capture_inline(source: str, payload: dict[str, Any], hub_dir: str | None) -
     if pending["workspace"]:
         workspaces.append(pending["workspace"])
     # Files left by older hook versions can still contain the original prompt.
-    prompt = sanitize_text(pending["prompt"], redact=True).strip()
+    redact = hub_settings(hub_dir).redact_secrets
+    prompt = sanitize_text(pending["prompt"], redact=redact).strip()
     if not prompt or _excluded_at_cwd(hub_dir, *workspaces):
         path.unlink(missing_ok=True)
         return
-    answer = sanitize_text(payload.get("last_assistant_message", ""), redact=True).strip()
+    answer = sanitize_text(payload.get("last_assistant_message", ""), redact=redact).strip()
     messages = [{"role": "user", "content": prompt}]
     if answer:
         messages.append({"role": "assistant", "content": answer})
@@ -1307,9 +1308,9 @@ def _prompt_memories(
 
 def _recall(payload: dict[str, Any], limit: int, hub_dir: str | None, source: str) -> None:
     """提交时召回一次，将本轮来源定位和记忆合并为一份宿主响应。"""
-    prompt = sanitize_text(payload.get("prompt", ""), redact=True).strip()
-    workspaces = _hook_workspaces(payload)
     settings = hub_settings(hub_dir)
+    prompt = sanitize_text(payload.get("prompt", ""), redact=settings.redact_secrets).strip()
+    workspaces = _hook_workspaces(payload)
     if not prompt or any(is_excluded_workspace(ws, settings.memhub_excluded_projects)
                          for ws in [str(Path.cwd()), *workspaces]):
         return
@@ -1545,7 +1546,7 @@ def hub_memory_get(
 def _personal_write(
     hub_dir: str | None, mode: str, content: str, retry: str, *, wait: bool = True, **fields: Any
 ) -> None:
-    content = sanitize_text(content, redact=True)
+    content = sanitize_text(content, redact=hub_settings(hub_dir).redact_secrets)
     excluded = _excluded_at_cwd(hub_dir)
     if excluded or not content.strip():
         skipped = {"skipped": "excluded" if excluded else "private"}
@@ -1713,7 +1714,7 @@ def hub_memory_list(
 
     async def remote() -> list[dict[str, Any]]:
         async with make_client(hub_dir) as client:
-            return await client.list_memories()
+            return await getattr(client, "list_current_memories", client.list_memories)()
 
     rows = current_rows(asyncio.run(remote()), query=query, limit=limit)
     if json_out:

@@ -143,7 +143,9 @@ async def test_stopped_original_recovers_plan_queue_and_one_to_one(tmp_path, fac
     assert not report["audit"]["nodes"]["a"]["latest"]
     with closing(ChromaVectorStore(str(dest / "store"))) as vector:
         assert set(vector.fact_versions("a")) == {"a", "b"}
-        assert fragments(vector, vector.get("raw"), "auto") == []
+        row, = fragments(vector, vector.get("raw"), "auto")
+        assert row["content"] == "raw" and row["retired_claims"] == ["a"]
+        assert fragments(vector, vector.get("raw"), "auto", annotate=False) == []
         assert vector.get_ids({"has_claims": True}) == ["raw"]
     with CursorStore(dest) as cursors:
         cursors.advance("fixture", "合成记录", 102, 1)

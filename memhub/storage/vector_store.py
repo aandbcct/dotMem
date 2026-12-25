@@ -41,6 +41,13 @@ def is_shared_store(path: Path) -> bool:
     )
 
 
+def check_shared_marker(root: Path, instance_id: str) -> None:
+    """持有档案锁后再核对标记，避免把不完整的目录当成新库。"""
+    info = json.loads((root / "shared-memory.json").read_text(encoding="utf-8"))
+    if not instance_id or info != {"format": 1, "instance_id": instance_id}:
+        raise RuntimeError("shared memory format or instance mismatch")
+
+
 def pack_vector(vector: list[float]) -> str:
     """A vector as base64 little-endian float16: what the replication log carries.
 

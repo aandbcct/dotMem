@@ -599,7 +599,7 @@ async function write(mode, content, fields = {}) {
 async function load() {
   dismissInspection();
   const history = state.history;
-  const data = await api("GET", "/v1/hub/memories" + (history ? "?purpose=history" : ""));
+  const data = await api("GET", "/v1/hub/memories" + (history ? "?purpose=history" : "?purpose=auto"));
   if (history !== state.history) return;
   state.rows = data.memories;
   state.byId = Object.fromEntries(state.rows.map(r => [r.id, r]));

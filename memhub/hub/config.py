@@ -234,6 +234,7 @@ class CursorStore:
 
     def __init__(self, hub_dir: str | Path | None = None) -> None:
         self._root = hub_root(hub_dir)
+        self.redact_secrets = hub_settings(self._root).redact_secrets
         self._conn = sqlite3.connect(str(self._root / "cursors.db"), timeout=30)
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS cursors (source TEXT NOT NULL, path TEXT NOT NULL, "

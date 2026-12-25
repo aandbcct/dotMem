@@ -137,10 +137,12 @@ async def test_status_separates_recall_paths_and_embedding_time(
     )])
     perf_counter = time.perf_counter
     embed_time = 0.0
+    queries = []
 
     async def embed(text: str) -> list[float]:
         nonlocal embed_time
         embed_time += 0.25
+        queries.append(text)
         return fake_embed.embed_sync(text)
 
     monkeypatch.setattr(fake_embed, "embed", embed)
@@ -153,7 +155,8 @@ async def test_status_separates_recall_paths_and_embedding_time(
         await remote.recall(query="端口", workspace=workspace)
         await remote.recall(query="端口", workspace=workspace)
         vector.upsert([_node(9, "external write", dim=fake_embed.dim)])
-        await remote.recall(query="端口", workspace=workspace)
+        await remote.recall(query="部署地址", workspace=workspace)
+        assert queries == ["端口", "端口", "部署地址"]
         last = (await remote.status())["recall"]
         await remote.recall(query="", limit=0, raw_limit=0, procedure_limit=0)
         assert (await remote.status())["recall"] == last
@@ -223,15 +226,17 @@ async def test_raw_recall_reuses_retired_claims_until_a_write(
     ) as remote:
         async def claims():
             out = await remote.recall(query=query, limit=0, procedure_limit=0, raw_limit=1)
-            # 旧材料没有区间，不能把已撤下的措辞和原文带回自动答案。
-            assert not out["conversations"]
+            return out["conversations"]
 
-        await claims()
-        await claims()
+        for _ in range(2):
+            row, = await claims()
+            assert row["content"] == raw.content
+            assert row["retired_claims"] == [old.content]
         assert claims_reads == [{old.node_id}]
 
         await remote.delete_memory(live.node_id)
-        await claims()
+        # 归档内容无法在这条旧原话里准确隔离，自动请求不返回。
+        assert not await claims()
         assert claims_reads == [{old.node_id}, {old.node_id, live.node_id}]
     await core.aclose()
 

@@ -171,7 +171,7 @@ async def test_raw_assistant_references_follow_archived_version(service, fake_ll
         else:
             assert reply.status_code == 404
     assert text in (await http.get(url+"&purpose=history")).text
-    assert text not in (await http.get("memories")).text
+    assert text not in (await http.get("memories?purpose=auto")).text
     assert text not in (await http.post("recall", json={"query": "青禾周五试用", "raw_limit": 5})).text
     assert (await http.post("writes", json=dict(body, request_id="changed",
                                                  messages=[dict(answer, references=[])]))).status_code == 409
@@ -191,7 +191,7 @@ async def test_archive_before_extract_never_turns_raw_into_fact(service, shared,
     assert final["status"] == "done" and not final["raw_only"]
     assert final["result"] == ({"outcome": "conflict", "changes": []} if shared else {"skipped": "archived"})
     assert not fake_llm.calls
-    assert "青禾" not in (await http.get("memories")).text
+    assert "青禾" not in (await http.get("memories?purpose=auto")).text
 
 
 async def test_derived_versions_require_all_original_dependencies(service, fake_llm):
@@ -215,7 +215,7 @@ async def test_derived_versions_require_all_original_dependencies(service, fake_
         assert (await http.get(f"memories/{mid}")).status_code == 404
         assert (await http.get(f"memories/{mid}?view=current")).status_code == 404
         assert (await http.get(f"memories/{mid}?purpose=history")).status_code == 200
-    assert "预演" not in (await http.get("memories")).text
+    assert "预演" not in (await http.get("memories?purpose=auto")).text
 
 
 async def test_short_source_keeps_unrelated_current_excerpt(service, fake_llm):
@@ -273,3 +273,48 @@ async def test_prompt_then_scan_shares_one_source_and_protects_answer(service, t
     reply, = [r["source_id"] for r in peers if r["role"] == "assistant"]
     assert (await http.delete("memories/" + mid)).status_code == 200
     assert (await http.get("conversations/" + reply)).status_code == 404
+
+
+@pytest.mark.parametrize("redact", [False, True])
+async def test_redaction_option_on_shared_turn_and_http_correction(service, fake_llm, redact):
+    state, http = service
+    state.client.settings.redact_secrets = redact
+    key = "sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+    clean = "<redacted type='openai_key'/>" if redact else key
+    phrase = "周五试用。"
+    text = f"🌱{key}<private>不要保存</private>。{phrase}"
+    origin = dict(client="desk", session="S", message="u", role="user", at=1700000000)
+    fake_llm.responses["extract"] = {"facts": [dict(content=phrase, speaker="user", quote=phrase)]}
+    body = dict(request_id="selected", mode="remember", wait=True, source=origin,
+                content=text, span=[text.index(phrase), len(text)])
+    job = (await http.post("writes", json=body)).json()
+    mid = job["result"]["changes"][0]["memory_id"]
+    item = (await http.get(f"memories/{mid}")).json()
+    evidence, = item["evidence"]
+    sid = evidence["source_id"]
+    raw = (await http.get(f"conversations/{sid}?purpose=history&context_turns=0")).json()
+    original = raw["conversations"][0]["content"]
+    assert original == f"🌱{clean}。{phrase}"
+    assert original[slice(*evidence["span"])] == phrase
+    result = await http.put(f"memories/{mid}", json={"content": f"新版 {key}"})
+    new = (await http.get("memories/" + result.json()["memory_id"])).json()
+    assert new["content"] == f"新版 {clean}"
+
+
+async def test_recalled_original_keeps_reason_and_marks_only_the_old_claim(service, fake_llm):
+    _, http = service
+    reason, old, new = "因为北楼漏水，", "摄影展改到东楼。", "摄影展改到南楼。"
+    fake_llm.responses["extract"] = {"facts": [dict(content=old, quote=old, speaker="user", message=1)]}
+    body = dict(request_id="venue", wait=True, content=reason+old,
+                source=dict(client="desk", session="S", message="v", role="user", at=1700000000))
+    result = (await http.post("writes", json=body)).json()["result"]
+    mid = result["changes"][0]["memory_id"]
+    sid, = (await http.get(f"memories/{mid}")).json()["source_ids"]
+    assert (await http.put(f"memories/{mid}", json={"content": new})).status_code == 200
+    answer = (await http.post("recall", json=dict(query="北楼漏水", raw_limit=5))).json()
+    row, = [r for r in answer["conversations"] if r["source_id"] == sid]
+    assert row["content"] == reason+old and row["retired_claims"] == [old]
+    assert all(m["memory_id"] != mid for m in answer["memories"]["normal"])
+    url = f"conversations/{sid}?context_turns=0&start=0&end={len(reason)}"
+    part, = (await http.get(url)).json()["conversations"]
+    assert part["content"] == reason and "retired_claims" not in part

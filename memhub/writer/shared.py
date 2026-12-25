@@ -116,8 +116,19 @@ def _replay(saved, payload):
     return result
 
 
-async def process_write(client, payload: dict) -> dict:
-    scope = (client.settings.default_app_id, "default", "")
+def edit_request(memory_id, replacement=None):
+    """SDK 和原 HTTP 接口没有新证据，沿同一版本操作更正或归档。"""
+    payload = {"request_id": str(uuid.uuid4()), "target": memory_id, "legacy_edit": True,
+               "mode": "correct" if replacement is not None else "archive", "raw_only": False}
+    if replacement is not None:
+        payload["replacement"] = replacement
+    else:
+        payload["expected_use"] = "normal"
+    return payload
+
+
+async def process_write(client, payload: dict, *, scope=None) -> dict:
+    scope = scope or (client.settings.default_app_id, "default", "")
     async with client._user_write_lock(*scope[:2]):
         return await _process(client, scope, payload)
 

@@ -215,7 +215,7 @@ class HubClient:
             "POST",
             "/v1/hub/recall",
             json={
-                "query": sanitize_text(query, redact=True),
+                "query": sanitize_text(query),
                 **({"context": context} if context is not None else {}),
                 "purpose": purpose,
                 "limit": limit,
@@ -242,6 +242,10 @@ class HubClient:
     async def list_memories(self) -> list[dict[str, Any]]:
         """All versions of the personal scope, newest first (browse rows)."""
         return (await self._request("GET", "/v1/hub/memories"))["memories"]
+
+    async def list_current_memories(self) -> list[dict[str, Any]]:
+        """按自动用途过滤后才把内容交给工具。"""
+        return (await self._request("GET", "/v1/hub/memories", params={"purpose": "auto"}))["memories"]
 
     async def update_memory(self, memory_id: str, content: str) -> dict[str, Any]:
         """Replace one current memory with a corrected version; history is kept."""

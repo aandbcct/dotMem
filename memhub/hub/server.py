@@ -14,7 +14,6 @@ from collections import Counter, deque
 from contextlib import ExitStack, asynccontextmanager, closing
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
 from typing import Any, Literal
 
 import portalocker
@@ -55,9 +54,11 @@ from memhub.hub.intake import HubContext, HubWriteRequest, is_shared, locate_una
 from memhub.hub.sync import HubSyncer, SyncBackend, project_received
 from memhub.hub.redact import sanitize_text
 from memhub.hub import lookup, visibility
+from memhub.hub.visibility import retired_claims_by_source as retired_claims_by_source
 from memhub.retrieval.hybrid_engine import hub_query
 from memhub.isolation import build_filter
 from memhub.locking import exclusive_file
+from memhub.storage.vector_store import check_shared_marker
 from memhub.retrieval.reader import Reader
 from memhub.retrieval.telemetry import (
     RecallBucket,
@@ -140,9 +141,7 @@ def _instance_id(root: Path, client: MemoryClient | None) -> str:
     if path.exists() and (not value or (expected and expected != value)):
         raise RuntimeError("Hub instance mismatch")
     if marker.exists():
-        info = json.loads(marker.read_text(encoding="utf-8"))
-        if not value or info != {"format": 1, "instance_id": value}:
-            raise RuntimeError("shared memory format or instance mismatch")
+        check_shared_marker(root, value)
         return value
 
     if value:
@@ -315,74 +314,6 @@ def _select_project_conventions(nodes: list[MemoryNode]) -> list[MemoryNode]:
     return facts[:fact_take] + profiles[:profile_take]
 
 
-def _source_ids_for_claim(node: MemoryNode) -> set[str]:
-    custom = node.custom or {}
-    ids = custom.get("raw_source_ids", custom.get("source_ids")) or []
-    return {str(s) for s in [custom.get("source_node_id"), *ids] if s}
-
-
-def _retired_index(
-    nodes: list[MemoryNode], raw_ids: set[str] | None = None
-) -> dict[str, dict[str, str]]:
-    """按旧原话来源索引失效及停用措辞，供服务内部定位，不随召回下发。"""
-    retired: dict[str, dict[str, str]] = {}
-    for node in nodes:
-        if node.is_latest and visibility.use(node) == "normal":
-            continue
-        refs = _source_ids_for_claim(node)
-        if raw_ids is not None:
-            refs &= raw_ids
-        for rid in refs:
-            retired.setdefault(rid, {})[node.node_id] = node.content
-    return retired
-
-
-def retired_claims_by_source(
-    nodes: list[MemoryNode], raw_ids: set[str] | None = None
-) -> dict[str, list[str]]:
-    index = _retired_index([node for node in nodes if node.content.strip()], raw_ids)
-    return {rid: list(claims.values()) for rid, claims in index.items()}
-
-
-class _RetiredClaimsIndex:
-    """Reverse provenance for superseded and archived claims in the Hub scope."""
-
-    def __init__(self) -> None:
-        self._lock = Lock()
-        self._snapshot: tuple[int, dict[str, dict[str, str]]] | None = None
-
-    def get(self, client: MemoryClient, raws) -> dict[str, dict[str, str]]:
-        # 新原话有证据区间，旧原话沿用反向来源索引。
-        raw_ids = {n.node_id for n in raws if n.layer == Layer.L0_RAW and not (n.custom or {}).get("source")}
-        if not raw_ids:
-            return {}
-        vector = client.factory.vector
-        with self._lock:
-            generation = vector.generation
-            if self._snapshot is None or self._snapshot[0] != generation:
-                where = build_filter(
-                    app_ids=[client.settings.default_app_id],
-                    user_id=HUB_USER_ID,
-                    agent_ids=[""],
-                    statuses=[MemoryStatus.ACTIVE],
-                    layers=[Layer.L1_FACT, Layer.L2_PROFILE],
-                )
-                where["$or"] = [{"is_latest": False}, {"quiet": True}, {"outdated": True}, {"archived": True}]
-                nodes = vector.get_metadata_nodes(where)
-                record_cache_rebuild(after_write=self._snapshot is not None)
-                self._snapshot = generation, _retired_index(nodes)
-            _, by_source = self._snapshot
-            # 旧库没有句内位置。仅在实际命中该来源时按需补齐失效措辞，不读向量。
-            selected = {rid: by_source[rid] for rid in raw_ids if rid in by_source}
-            missing = {mid for claims in selected.values() for mid, text in claims.items() if not text}
-            if missing:
-                for node in vector.get_many({"node_id": {"$in": list(missing)}}, limit=None):
-                    for rid in _source_ids_for_claim(node):
-                        if rid in by_source and node.node_id in by_source[rid]:
-                            by_source[rid][node.node_id] = node.content
-            return selected
-
-
 def _hub_readable(node: MemoryNode, app_id: str) -> bool:
     """Same scope as the short-prefix scan: this hub, non-raw, personal agent."""
     return (
@@ -510,10 +441,15 @@ def create_hub_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         with ExitStack() as stack:
-            try:
-                stack.enter_context(exclusive_file(root / "hub.lock", wait=False))
-            except portalocker.exceptions.AlreadyLocked as exc:
-                raise RuntimeError(f"another MemHub Core already owns {root}") from exc
+            if getattr(client, "_offline_root", None) == root:
+                # 嵌入式调用方已经持有同一把锁，服务期间不能再把该客户端交给第二个实例。
+                stack.callback(setattr, client, "_offline_root", root)
+                client._offline_root = None
+            else:
+                try:
+                    stack.enter_context(exclusive_file(root / "hub.lock", wait=False))
+                except portalocker.exceptions.AlreadyLocked as exc:
+                    raise RuntimeError(f"another MemHub Core already owns {root}") from exc
             # 在此校验目录格式，持锁后才可初始化身份。
             cfg = sync if sync is not None else load_sync_config(root)
             if client is None:
@@ -549,7 +485,7 @@ def create_hub_app(
         try:
             app.state.client = core_client
             app.state.project_views = ProjectViewCache()
-            app.state.retired_claims = _RetiredClaimsIndex()
+            app.state.retired_claims = visibility.RetiredClaimsIndex()
 
             async def configure_sync(cfg: SyncConfig | None, backend=None) -> None:
                 """(Re)start replication for ``cfg``; None stops it."""
@@ -784,7 +720,9 @@ def create_hub_app(
             excluded = await asyncio.to_thread(
                 is_excluded_workspace, body.workspace_id, client.settings.memhub_excluded_projects
             )
-            payload = None if excluded else await asyncio.to_thread(prepare_write, original)
+            payload = None if excluded else await asyncio.to_thread(
+                prepare_write, original, redact=client.settings.redact_secrets
+            )
             if payload is None:
                 outcome = ({"outcome": "skipped", "changes": []} if is_shared(original)
                            else {"skipped": "excluded" if excluded else "private"})
@@ -950,7 +888,7 @@ def create_hub_app(
 
     @app.post("/v1/hub/recall", dependencies=[Depends(verify)])
     async def recall(body: HubRecallRequest):
-        body.query = sanitize_text(body.query, redact=True)
+        body.query = sanitize_text(body.query, redact=app.state.client.settings.redact_secrets)
         if not body.query.strip() and max(body.limit, body.procedure_limit, body.raw_limit) > 0:
             raise HTTPException(422, "empty query")
         if await asyncio.to_thread(
@@ -1080,8 +1018,8 @@ def create_hub_app(
         return UI_PAGE.read_text(encoding="utf-8")
 
     @app.get("/v1/hub/memories", dependencies=[Depends(verify)])
-    async def list_memories(purpose: Literal["auto", "history"] = "auto"):
-        """默认仅列出当前可用条目，本人明确查看历史时返回完整版本列表。"""
+    async def list_memories(purpose: Literal["auto", "history"] = "history"):
+        """管理列表默认返回所有版本，调用方可显式只查自动可用条目。"""
         core_client: MemoryClient = app.state.client
         nodes = await asyncio.to_thread(
             core_client.factory.vector.get_many,
@@ -1096,17 +1034,7 @@ def create_hub_app(
         def rows():
             if purpose == "history":
                 return browse_rows(nodes)
-            retired = app.state.retired_claims.get(core_client, nodes)
-            result = []
-            for n in visibility.available(core_client.factory.vector, nodes, "auto").values():
-                if n.layer == Layer.L0_RAW:
-                    fragments = visibility.fragments(
-                        core_client.factory.vector, n, "auto", retired=retired.get(n.node_id)
-                    )
-                    if not fragments:
-                        continue
-                    n.content = " … ".join(row["content"] for row in fragments)
-                result.append(n)
+            result = visibility.current_nodes(core_client, nodes, app.state.retired_claims)
             return browse_rows(result)
 
         return {"memories": await asyncio.to_thread(rows)}
@@ -1162,12 +1090,9 @@ def create_hub_app(
                 (target.app_id, target.user_id, target.agent_id) != (client.settings.default_app_id, HUB_USER_ID, "")
                 or (target.layer == Layer.L0_RAW and replacement is not None)):
             raise HTTPException(404, "memory not found")
-        payload = {"request_id": str(uuid.uuid4()), "target": memory_id, "legacy_edit": True,
-                   "mode": "correct" if replacement is not None else "archive", "raw_only": False}
-        if replacement is not None:
-            payload["replacement"] = replacement
-        else:
-            payload["expected_use"] = "normal"
+        from memhub.writer.shared import edit_request
+
+        payload = edit_request(memory_id, replacement)
         app.state.queue.submit(payload)
         job = await app.state.queue.wait(payload["request_id"])
         if job["status"] == "failed":
@@ -1182,7 +1107,7 @@ def create_hub_app(
     async def edit_memory(memory_id: str, body: HubMemoryEdit):
         """A user correction: a new current version; the old one stays as history."""
         content = sanitize_text(
-            body.content, redact=True
+            body.content, redact=app.state.client.settings.redact_secrets
         )
         if not content.strip():
             raise HTTPException(

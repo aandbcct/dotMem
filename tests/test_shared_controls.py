@@ -48,6 +48,8 @@ async def test_visible_history_recovery_and_correction(hub, fake_llm):
                                         context_turns=0, span=tuple(evidence["span"]))
     assert source["conversations"][0]["content"] == text
     assert quiet["use"] == "quiet"
+    assert first in {r["id"] for r in await hub.list_memories()}
+    assert first not in {r["id"] for r in await hub.list_current_memories()}
     wrong = await submit(hub, "archive", "用过期状态归档", target=first, expected_use="normal")
     assert wrong["outcome"] == "conflict"
     await submit(hub, "resume", "允许提及", target=first, expected_use=quiet["use"])
@@ -56,6 +58,13 @@ async def test_visible_history_recovery_and_correction(hub, fake_llm):
     revised = await submit(hub, "correct", "换到周六", target=first, expected_use="outdated",
                            replacement="青禾周六试用。")
     second = revised["changes"][0]["memory_id"]
+    historical = await hub.get_conversation(evidence["source_id"], context_turns=0)
+    assert historical["conversations"][0]["retired_claims"] == [text]
+    await submit(hub, "quiet", "暂时不要提日期", target=second, expected_use="normal")
+    with pytest.raises(httpx.HTTPStatusError) as denied:
+        await hub.get_conversation(evidence["source_id"], context_turns=0)
+    assert denied.value.response.status_code == 404
+    await submit(hub, "resume", "允许再次提及日期", target=second, expected_use="quiet")
     await submit(hub, "archive", "归档日期", target=second, expected_use="normal")
     history = await hub.get_memory(first, view="history", purpose="history")
     assert {x["memory_id"] for x in history["items"]} == {first, second}
@@ -275,7 +284,7 @@ assert.ok(state.byId.past);
 const leaving = handlers.change({target:{checked:false}});
 assert.equal(state.byId.past, undefined);
 await leaving;
-assert.deepEqual(paths, ["/v1/hub/identity","/v1/hub/memories","/v1/hub/memories?purpose=history","/v1/hub/memories"]);
+assert.deepEqual(paths, ["/v1/hub/identity","/v1/hub/memories?purpose=auto","/v1/hub/memories?purpose=history","/v1/hub/memories?purpose=auto"]);
 connected = false;
 location.hostname = "remote";
 state.token = readToken();

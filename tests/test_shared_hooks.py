@@ -52,7 +52,8 @@ class Writer:
 
 
 @pytest.mark.parametrize("host", ["codex", "claude-code"])
-async def test_exact_input_and_full_turn_share_origin_with_mcp(tmp_path, host):
+async def test_exact_input_and_full_turn_share_origin_with_mcp(tmp_path, host, monkeypatch):
+    monkeypatch.setenv("MEMHUB_REDACT_SECRETS", "true")
     path = tmp_path / "s.jsonl"
     secret = "sk-" + "x" * 25
     prompt = f"🚂 {secret}，<private>隐私</private>记住在周五试用。"
