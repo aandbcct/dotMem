@@ -49,18 +49,15 @@ def _author(source):
     return info
 
 
-async def _sources(client, scope, payload):
+async def _sources(client, scope, payload, signals):
     vector = client.factory.vector
     raws = []
     maintenance = payload["mode"] not in ("remember", "auto")
-    signals = None
-    if payload["mode"] == "auto" and payload.get("tool_signals"):
-        signals = extract_tool_signals(None, extra=payload["tool_signals"])
-    for source, content in _messages(payload):
-        # 原工程轨迹只归首条本人原话，不交普通提炼器。
-        trace = None
-        if signals and source["role"] == "user":
-            trace, signals = signals, None
+    messages = list(_messages(payload))
+    # 工具回执属于 Agent。只有整轮能唯一定位到一条助手回复时才随它存档。
+    attach = signals and sum(src["role"] == "assistant" for src, _ in messages) == 1
+    for source, content in messages:
+        trace = signals if attach and source["role"] == "assistant" else None
         sid = source_id(scope, source)
         raw = vector.get(sid)
         if raw is None:
@@ -129,13 +126,19 @@ async def _process(client, scope, payload):
     vector = client.factory.vector
     mode = payload["mode"]
     legacy = payload.get("legacy_edit")
+    signals = None
+    if mode == "auto" and payload.get("tool_signals"):
+        signals = extract_tool_signals(None, extra=payload["tool_signals"])
     if payload.get("raw_ids"):
         records = vector.get_by_ids(payload["raw_ids"])
         raws = [records[sid] for sid in payload["raw_ids"]]
     else:
         if source_conflict(vector, scope, payload):
             return _conflict(vector)
-        raws = [] if legacy else await _sources(client, scope, payload)
+        raws = [] if legacy else await _sources(client, scope, payload, signals)
+    # 延后提炼从原话恢复回执。先找助手，旧库仍可读原先挂在用户消息上的记录。
+    stored_signals = next((r.custom["tool_signals"] for r in raws
+                           if r.custom["role"] == "assistant" and r.custom.get("tool_signals")), None)
     ids = [raw.node_id for raw in raws]
     span = list(payload.get("span") or [0, len(raws[0].content)]) if raws else None
     operation = [scope, mode, ids, span, payload.get("target"), payload.get("replacement"),
@@ -146,6 +149,9 @@ async def _process(client, scope, payload):
     if mode == "auto" and payload.get("raw_only"):
         refs = {k: payload[k] for k in ("source", "context", "requester_id") if k in payload}
         if "tool_files" in payload:
+            # 没有唯一回复时只在待提炼的任务中保留净化后的回执，不伪造助手发言。
+            if signals and not stored_signals:
+                refs["tool_signals"] = signals
             refs.update({k: payload[k] for k in ("tool_files", "workspace_id", "branch") if k in payload})
         return {"outcome": "raw", "changes": [], "_payload_refs": dict(refs, raw_ids=ids, mode=mode)}
     saved = vector.completed_request(key)
@@ -165,7 +171,7 @@ async def _process(client, scope, payload):
                 messages=[{"role": r.custom["role"], "content": r.content} for r in raws],
                 raw=primary, sources=raws, request_id=key, files=payload["tool_files"],
                 workspace_id=payload.get("workspace_id"), branch=payload.get("branch"),
-                tool_signals=primary.custom.get("tool_signals"),
+                tool_signals=stored_signals or signals or primary.custom.get("tool_signals"),
             )
             turn.procedure_ids = procedure.node_ids
         node_ids, _, _ = await writer.agent.run_system1(

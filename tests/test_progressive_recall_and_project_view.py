@@ -816,7 +816,8 @@ async def test_execution_signals_wired_across_agentica_claude_codex_and_sdk_with
             assert len(nodes) == 6
             assert sum("scene" in c["questions"] for c in core.factory.jev.calls) == 2
             traced = [n for n in nodes if n.custom.get("tool_signals")]
-            assert len(traced) == 2 and all(n.custom["role"] == "user" for n in traced)
+            assert len(traced) == 2 and all(n.custom["role"] == "assistant" for n in traced)
+            assert all("tool_signals" not in n.custom for n in nodes if n.custom["role"] == "user")
             assert all("tool_signals" not in n.custom["source"] for n in nodes)
             assert all("tool_signals" not in n.custom for n in nodes if n.session_id == "claude-code:ordinary")
             raws = {n.session_id: n for n in traced}

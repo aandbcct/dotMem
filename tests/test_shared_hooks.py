@@ -331,6 +331,7 @@ async def test_tool_turn_keeps_each_source_and_writes_one_procedure(
     payload, = writer.sent
     assert [m["message"] for m in payload["messages"]] == ["id-1", "id-2", "id-4"]
     assert payload["tool_files"] == ["ledger/db.py"]
+    payload["tool_signals"] = [dict(call_id="check", tool="shell", target="check-wal", ok=True, exit_code=0)]
     assert "不可上传的输入" not in json.dumps(payload, ensure_ascii=False)
 
     fake_llm.responses["json"] = {"candidates": [{
@@ -361,6 +362,11 @@ async def test_tool_turn_keeps_each_source_and_writes_one_procedure(
             assert detail["workspace_id"]
             sources = [vector.get(sid).custom["source"]["message"] for sid in method.custom["source_ids"]]
             assert sources == ["id-1", "id-2", "id-4"]
+            records = [vector.get(sid) for sid in method.custom["source_ids"]]
+            assert [r.custom["role"] for r in records if r.custom.get("tool_signals")] == ["assistant"]
+            assert records[-1].custom["tool_signals"][0]["call_id"] == "check"
+            proposal, = [json.loads(c["user"]) for c in fake_llm.calls if "check-wal" in c["user"]]
+            assert proposal["tool_signals"][0]["target"] == "check-wal"
             assert next(n for n in facts if n.kind == "decision").custom["source_ids"] == method.custom["source_ids"][1:2]
             counts = len(fake_llm.calls), len(fake_jev.calls)
             assert counts[0] == 2

@@ -9,6 +9,7 @@ from memhub.hub.client import HubClient
 from memhub.hub.config import CursorStore
 from memhub.hub.server import create_hub_app
 from memhub.hub.sources import register_prompt, resolve_prompt, scan_file
+from memhub.types import Layer
 from memhub.writer.shared import source_id
 
 
@@ -23,6 +24,31 @@ async def service(tmp_path, fake_embed, fake_llm, fake_jev):
     ) as http:
         yield app.state, http
     await client.aclose()
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("answers", [0, 2])
+async def test_tool_receipt_without_unique_reply_stays_on_turn(service, fake_llm, fake_jev, deferred, answers):
+    state, http = service
+    fake_jev.responses = {"scene": "CODING"}
+    fake_llm.responses["json"] = {"candidates": []}
+    body = dict(request_id="no-reply", wait=True, mode="auto", raw_only=deferred,
+                source=dict(client="desk", session="s"),
+                messages=[dict(message="u1", role="user", content="检查数据库", at=1700000000)],
+                tool_files=[], tool_signals=[dict(tool="shell", call_id="c", target="check-wal", ok=True)])
+    for i in range(answers):
+        body["messages"].append(dict(message=f"a{i}", role="assistant", content=f"阶段 {i}", at=1700000001+i))
+    job = (await http.post("writes", json=body)).json()
+    assert job["status"] == "done", job
+    if deferred:
+        assert queued(state, "no-reply")["tool_signals"][0]["call_id"] == "c"
+        assert (await http.post("extract")).json()["queued"] == 1
+        assert (await state.queue.wait("no-reply"))["status"] == "done"
+    raws = state.client.factory.vector.get_many({"layer": Layer.L0_RAW.value}, limit=None)
+    assert len(raws) == 1 + answers and all("tool_signals" not in r.custom for r in raws)
+    assert queued(state, "no-reply") == {"request_id": "no-reply"}
+    proposal, = [json.loads(c["user"]) for c in fake_llm.calls if "check-wal" in c["user"]]
+    assert proposal["tool_signals"][0]["target"] == "check-wal"
 
 
 def queued(state, rid):
